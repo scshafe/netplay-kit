@@ -233,6 +233,25 @@ void many_matches_at_once_and_capacity() {
   CHECK(f.status(f.call("POST", "/rooms", room_body("c", {5, 6}))) == 201);
 }
 
+// Review defect D4: the transport's connection cap was its own default (64), whatever max_matches was, so the
+// players of matches the server had accepted could be refused, silently. The cap now covers every seat.
+void every_seat_of_every_match_can_connect() {
+  gameserver::GameServerConfig cfg;
+  cfg.max_matches = 5;
+  cfg.transport.max_connections = 4;  // too small, as 64 is for 16 four-seat matches
+  Fixture f(std::move(cfg));
+  for (int m = 0; m < 5; ++m) {
+    CHECK(f.status(f.call("POST", "/rooms", room_body("m" + std::to_string(m), {2 * m + 1, 2 * m + 2}))) == 201);
+  }
+  for (int m = 0; m < 5; ++m) {
+    f.add_player("m" + std::to_string(m), 2 * m + 1, static_cast<std::uint8_t>(2 * m + 1));
+    f.add_player("m" + std::to_string(m), 2 * m + 2, static_cast<std::uint8_t>(2 * m + 2));
+  }
+  f.run(3'000'000);
+  for (auto& p : f.players) CHECK(p.session->state() == session::ClientSession::State::Running);
+  CHECK(f.gs->transport().connection_count() == 10);
+}
+
 void the_control_api_needs_the_secret_and_checks_its_input() {
   Fixture f;
   CHECK(f.status(f.call("POST", "/rooms", room_body("x", {1}), "")) == 401);
@@ -277,6 +296,9 @@ void a_short_secret_or_no_factory_is_refused() {
   cfg.control_secret = "short";
   CHECK(!gameserver::GameServer::create(*link, cfg, &err));
   cfg.control_secret = kSecret;
+  cfg.max_matches = gameserver::kMaxMatches + 1;
+  CHECK(!gameserver::GameServer::create(*link, cfg, &err));
+  cfg.max_matches = 16;
   CHECK(gameserver::GameServer::create(*link, cfg, &err));
 }
 
@@ -489,6 +511,7 @@ int main() {
   creating_a_game_and_playing_it();
   the_room_view_shows_options_and_no_tokens();
   many_matches_at_once_and_capacity();
+  every_seat_of_every_match_can_connect();
   the_control_api_needs_the_secret_and_checks_its_input();
   only_the_right_token_gets_a_seat();
   bad_joiners_are_closed();
