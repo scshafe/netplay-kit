@@ -144,8 +144,20 @@ void Match::on_message(transport::ConnectionId id, const transport::Message& mes
   for (Seat& s : seats_) {
     if (s.connected && s.id == id) seat = &s;
   }
-  if (!seat || state_ != State::Running) return;
+  if (!seat) return;
   const auto type = msg::type_of(message.data);
+  if (state_ == State::Finished) {
+    // After the end only the acknowledgement matters: it lets the flush stop as soon as every client has
+    // the last frames, instead of always running to flush_timeout (review defect D3). Nothing else is
+    // taken, and nothing counts against the client.
+    msg::Inputs in;
+    if (!flushed_ && type == msg::Type::Inputs && message.channel == transport::Channel::Unreliable &&
+        msg::decode_inputs(message.data, in_size_, in)) {
+      seat->ack = std::max(seat->ack, std::min(in.canonical_ack, next_final_));
+    }
+    return;
+  }
+  if (state_ != State::Running) return;
   if (type == msg::Type::Hash && message.channel == transport::Channel::Reliable) {
     msg::Hash h;
     if (msg::decode_hash(message.data, h)) on_hash(*seat, h);

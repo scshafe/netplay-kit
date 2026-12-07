@@ -24,7 +24,11 @@
 //        -> {"state", "options"}; while playing also {"server": {"udp"}, "room_id", "token", "seat"}: what a
 //           client needs for the game server's Join. Only that seat's own token.
 // Game server API (Bearer control secret):
-//   POST /control/servers                {"control", "udp", "max_matches", "matches"}
+//   POST /control/servers                {"control", "udp", "max_matches", "matches", "boot"?, "rooms"?}
+//        "boot": an id new for each game-server process; when it changes, the rooms playing there are
+//        failed as server_lost at once. "rooms": the ids the server still holds; a room playing there
+//        that is missing from two registrations in a row is failed the same way. Both are optional
+//        (older game servers send neither and are only timed out).
 //   POST /control/rooms/<id>/result      {"outcome", "frames", "joined", "result"}
 //
 // Room states: open -> starting (all seats taken and ready; assigning) -> playing
@@ -65,7 +69,9 @@ struct LobbyConfig {
   transport::Micros idle_room_ttl = 1'800'000'000;
   transport::Micros finished_ttl = 600'000'000;
   transport::Micros max_wait = 25'000'000;
-  // Per source address: requests that change something (a token bucket).
+  // Requests that change something (a token bucket), per seat for those with a valid seat secret and
+  // per source address for the rest; POST /me with a valid secret is not counted. Forwarded headers are
+  // not trusted (docs/decisions/0007-lobby-write-limit.md).
   double writes_per_second = 2;
   double write_burst = 20;
   // The home page (site.hpp): what it says, and optionally a directory of files that replace the default page's.
@@ -119,6 +125,7 @@ class Lobby {
     std::uint64_t version = 1;
     std::string error;
     std::string server;  // key of the game server it was assigned to
+    int missing = 0;     // registrations in a row from that server that did not list it
     json::Value result;
     transport::Micros created = 0, activity = 0, empty_since = 0, finished_at = 0;
     std::vector<Waiter> waiters;
@@ -131,6 +138,7 @@ class Lobby {
     transport::Micros resolved = 0;
     http::Lookup lookup;                      // of `control`, off the loop
     std::int64_t assigned = 0;  // rooms the lobby has sent there that have not reported back
+    std::string boot;           // the process's id from its last registration, if it sends one
   };
 
   explicit Lobby(const LobbyConfig& c);
@@ -147,12 +155,14 @@ class Lobby {
   http::Response register_server(const http::Request& r);
   http::Response room_result(Room& room, const http::Request& r);
   Seat* seat_for(Room& room, const http::Request& r);
+  bool take_write(const transport::Address& peer, const Seat* seat);
   json::Value room_view(const Room& room) const;
   json::Value summary(const Room& room) const;
   void changed(Room& room);
   void maybe_start(Room& room);
   void assign(Room& room, std::string body, std::vector<std::string> tried);
   void fail_assignment(Room& room, std::string_view why);
+  void lose_room(Room& room);
   void remove_room(const std::string& id);
   GameServer* pick_server(const std::vector<std::string>& tried);
   std::string new_id();
