@@ -62,6 +62,11 @@ std::unique_ptr<GameServer> GameServer::create(transport::Link& link, GameServer
   if (!config.factory) return fail("no simulation factory");
   if (config.control_secret.size() < kMinSecret) return fail("the control secret is missing or too short");
   if (config.max_matches == 0) return fail("max_matches must be at least 1");
+  if (config.max_matches > kMaxMatches) return fail("max_matches is too large");
+  // Every seat of every match, and every connection still to join, must fit under the transport's cap, or a
+  // player of a match the server accepted is refused with no reply (review defect D4). A larger cap is kept.
+  config.transport.max_connections =
+      std::max(config.transport.max_connections, config.max_matches * kMaxSeats + config.max_unjoined);
   config.match.max_message_size = config.transport.connection.max_message_size;
   std::unique_ptr<GameServer> gs(new GameServer(link, std::move(config)));
   GameServer* self = gs.get();
