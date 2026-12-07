@@ -430,7 +430,7 @@ Lobby::GameServer* Lobby::pick_server(const std::vector<std::string>& tried) {
   const std::string* best_key = nullptr;
   for (auto& kv : servers_) {
     GameServer& g = kv.second;
-    if (now_ - g.seen > cfg_.server_ttl || now_ < g.avoid_until) continue;
+    if (now_ - g.seen > cfg_.server_ttl || now_ < g.avoid_until || !g.addr) continue;
     if (std::find(tried.begin(), tried.end(), kv.first) != tried.end()) continue;
     const std::int64_t free = g.max_matches - std::max(g.matches, g.assigned);
     if (free <= 0) continue;
@@ -448,15 +448,6 @@ void Lobby::assign(Room& room, std::string body, std::vector<std::string> tried)
   if (!g) return fail_assignment(room, "no_server");
   const std::string key = g->control;
   tried.push_back(key);
-  const auto hp = http::parse_host_port(g->control, 80);
-  if (!g->addr || now_ - g->resolved > 60'000'000) {
-    g->addr = hp ? http::resolve(hp->host, hp->port) : std::nullopt;
-    g->resolved = now_;
-  }
-  if (!g->addr) {
-    g->avoid_until = now_ + cfg_.server_penalty;
-    return assign(room, std::move(body), std::move(tried));
-  }
   http::OutgoingRequest q;
   q.method = "POST";
   q.path = "/rooms";
@@ -518,6 +509,14 @@ Response Lobby::register_server(const Request& r) {
   g.max_matches = *max->as_int();
   g.matches = *matches->as_int();
   g.seen = now_;
+  // The control address is looked up on a helper thread (review defect D5): a slow resolver must not stop
+  // the lobby. Until the first answer the server gets no rooms; after that, the old address serves while
+  // a fresh lookup runs once a minute.
+  if (!g.lookup.running() && (!g.addr || now_ - g.resolved > 60'000'000)) {
+    if (const auto hp = http::parse_host_port(key, 80)) g.lookup.start(hp->host, hp->port, cfg_.resolve);
+    g.resolved = now_;
+    if (std::optional<transport::Address> found; g.lookup.poll(found)) g.addr = found;  // a literal: at once
+  }
   return ok_json(json::Value(json::Value::Object{}));
 }
 
@@ -603,6 +602,10 @@ void Lobby::update(Micros now) {
   }
   for (const auto& id : gone) remove_room(id);
   for (auto it = servers_.begin(); it != servers_.end();) {
+    if (std::optional<transport::Address> found; it->second.lookup.poll(found)) {
+      it->second.addr = found;
+      if (!found) say("cannot find the address of game server " + it->first);
+    }
     it = (now - it->second.seen > 3 * cfg_.server_ttl) ? servers_.erase(it) : std::next(it);
   }
 }

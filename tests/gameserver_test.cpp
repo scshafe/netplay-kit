@@ -5,6 +5,10 @@
 #include <functional>
 #include <map>
 
+#include <atomic>
+#include <chrono>
+#include <thread>
+
 #include "check.hpp"
 #include "npk/gameserver/game_server.hpp"
 #include "npk/session/client_session.hpp"
@@ -383,6 +387,45 @@ void registration_is_repeated_and_authenticated() {
   CHECK(f.lobby->unauthorized == 0 && f.gs->stats().registrations_ok >= 3);
 }
 
+// Review defect D5: the game server looked the lobby's name up with a blocking call from update(), so a slow
+// resolver stopped every match on the server. Here the first lookup finds nothing (the lobby's name is not in
+// DNS yet, as when containers start together) and the next ones take a second each.
+void a_slow_resolver_does_not_stop_the_matches() {
+  auto lobby = std::make_unique<FakeLobby>();
+  const std::uint16_t port = lobby->server->local_address().port;
+  auto calls = std::make_shared<std::atomic<int>>(0);
+  gameserver::GameServerConfig cfg;
+  cfg.lobby = "lobby.test:" + std::to_string(port);
+  cfg.advertise_control = "gameserver:9000";
+  cfg.advertise_udp = "play.example:7000";
+  cfg.register_interval = 2'000'000;
+  cfg.resolve = [calls, port](const std::string& host, std::uint16_t p) -> std::optional<Address> {
+    if (host != "lobby.test" || p != port) return std::nullopt;
+    if (calls->fetch_add(1) == 0) return std::nullopt;
+    std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+    return Address::loopback_v4(port);
+  };
+  using Clock = std::chrono::steady_clock;
+  auto worst = Clock::duration::zero();
+  auto t = Clock::now();
+  Fixture f(std::move(cfg));
+  worst = std::max(worst, Clock::now() - t);
+  f.lobby = std::move(lobby);
+  CHECK(f.status(f.call("POST", "/rooms", room_body("s1", {1, 2}))) == 201);
+  f.add_player("s1", 1, 1);
+  f.add_player("s1", 2, 2);
+  const auto start = Clock::now();
+  while (f.lobby->registrations.empty() && Clock::now() - start < std::chrono::seconds(20)) {
+    t = Clock::now();
+    f.step();
+    worst = std::max(worst, Clock::now() - t);
+  }
+  CHECK(calls->load() >= 2);                  // it did go back to the resolver
+  CHECK(!f.lobby->registrations.empty());     // and registered once the answer came
+  CHECK(worst < std::chrono::milliseconds(300));  // while no update waited for it
+  for (auto& p : f.players) CHECK(p.session->state() == session::ClientSession::State::Running);
+}
+
 void results_are_retried_and_then_dropped() {
   gameserver::GameServerConfig cfg;
   cfg.max_result_tries = 3;
@@ -440,6 +483,7 @@ int main() {
   a_finished_match_reports_its_result();
   registration_is_repeated_and_authenticated();
   results_are_retried_and_then_dropped();
+  a_slow_resolver_does_not_stop_the_matches();
   nobody_showing_up_and_everybody_leaving();
   std::puts("gameserver_test: ok");
   return 0;

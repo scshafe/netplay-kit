@@ -54,6 +54,7 @@ struct GameServerConfig {
   std::string advertise_control;  // how the lobby reaches the control API, "host:port"
   std::string advertise_udp;      // how players reach the UDP port, "host:port"
   transport::Micros register_interval = 5'000'000;
+  http::ResolveFn resolve;        // how the lobby's name is looked up, off the loop; empty: http::resolve
 
   transport::Micros unjoined_timeout = 5'000'000;
   std::size_t max_unjoined = 64;
@@ -142,6 +143,7 @@ class GameServer final : private session::MatchIo {
   std::unordered_map<transport::ConnectionId, Unjoined> unjoined_;
   std::vector<PendingResult> results_;
   std::optional<transport::Address> lobby_addr_;
+  http::Lookup lobby_lookup_;
   std::string lobby_host_;
   transport::Micros next_register_ = 0, next_resolve_ = 0, now_ = 0;
   bool register_in_flight_ = false;

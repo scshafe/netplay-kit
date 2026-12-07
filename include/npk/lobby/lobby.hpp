@@ -72,6 +72,7 @@ struct LobbyConfig {
   SiteConfig site{};
   std::filesystem::path site_dir{};
   std::function<void(std::string_view)> log;  // optional; never given a secret or a token
+  http::ResolveFn resolve;                     // how game servers' names are looked up, off the loop; empty: http::resolve
 };
 
 struct LobbyStats {
@@ -126,8 +127,9 @@ class Lobby {
     std::string control, udp;
     std::int64_t max_matches = 0, matches = 0;
     transport::Micros seen = 0, avoid_until = 0;
-    std::optional<transport::Address> addr;
+    std::optional<transport::Address> addr;  // assignments go only to a server whose address is known
     transport::Micros resolved = 0;
+    http::Lookup lookup;                      // of `control`, off the loop
     std::int64_t assigned = 0;  // rooms the lobby has sent there that have not reported back
   };
 

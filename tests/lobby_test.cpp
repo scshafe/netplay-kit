@@ -10,6 +10,9 @@
 #include <functional>
 #include <random>
 
+#include <chrono>
+#include <thread>
+
 #include "check.hpp"
 #include "npk/gameserver/game_server.hpp"
 #include "npk/lobby/lobby.hpp"
@@ -404,6 +407,41 @@ void a_lost_server_fails_its_rooms() {
   CHECK(*v.body.find("state")->as_string() == "finished" && *v.body.find("result")->find("outcome")->as_string() == "server_lost");
 }
 
+// Review defect D5: the lobby looked a game server's name up with a blocking call while assigning a room,
+// stopping every request it serves. Here the lookup takes a second.
+void a_slow_resolver_does_not_stop_the_lobby() {
+  FakeServer s(201);
+  const std::uint16_t port = s.http->local_address().port;
+  lobby::LobbyConfig cfg;
+  cfg.resolve = [port](const std::string& host, std::uint16_t p) -> std::optional<Address> {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+    return host == "gs.test" && p == port ? std::optional<Address>(Address::loopback_v4(port)) : std::nullopt;
+  };
+  World w(cfg);
+  w.fakes.push_back(&s);
+  using Clock = std::chrono::steady_clock;
+  auto worst = Clock::duration::zero();
+  auto timed = [&](auto&& fn) {
+    const auto t = Clock::now();
+    fn();
+    worst = std::max(worst, Clock::now() - t);
+  };
+  const std::string reg = "{\"control\":\"gs.test:" + std::to_string(port) + "\",\"udp\":\"fake:7000\",\"max_matches\":2,\"matches\":0}";
+  timed([&] { CHECK(w.control("/control/servers", reg).status == 200); });
+  // While the lookup runs the server gets no rooms, and the lobby keeps answering.
+  const auto early = w.make_room("early", 1);
+  timed([&] { w.ready(early, w.join(early, "ann")); });
+  timed([&] { w.run(200'000); });
+  CHECK(w.state(early) == "open");
+  std::this_thread::sleep_for(std::chrono::milliseconds(1200));  // the lookup's thread answers meanwhile
+  timed([&] { w.step(); });
+  const auto room = w.make_room("later", 1);
+  timed([&] { w.ready(room, w.join(room, "bob")); });
+  timed([&] { w.run(300'000); });
+  CHECK(w.state(room) == "playing" && s.requests == 1);
+  CHECK(worst < std::chrono::milliseconds(300));
+}
+
 void the_control_side_is_authenticated_and_checked() {
   World w;
   FakeServer s(201);
@@ -614,6 +652,7 @@ int main() {
   no_server_then_a_server();
   failing_over_between_servers();
   a_lost_server_fails_its_rooms();
+  a_slow_resolver_does_not_stop_the_lobby();
   the_control_side_is_authenticated_and_checked();
   writes_are_rate_limited_per_address();
   absent_players_and_stale_rooms_are_cleaned_up();
