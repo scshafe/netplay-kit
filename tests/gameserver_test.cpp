@@ -395,6 +395,25 @@ void a_finished_match_reports_its_result() {
   CHECK(f.status(f.call("POST", "/rooms", room_body("g2", {3, 4}))) == 201);
 }
 
+// Review defect D3: the server ignored every message once the game was over, so the clients' acknowledgements
+// of the last frames never counted and every match lingered for the whole flush timeout (3 s) before it ended,
+// reported its result and let its clients go.
+void a_finished_match_lets_go_once_the_clients_have_the_end() {
+  Fixture f({}, true);
+  CHECK(f.status(f.call("POST", "/rooms", room_body("e1", {1, 2}, "{\"end_after\":120}"))) == 201);
+  f.add_player("e1", 1, 1);
+  f.add_player("e1", 2, 2);
+  const Micros t0 = f.net.now();
+  while (f.gs->match_count() > 0 && f.net.now() - t0 < 10'000'000) f.step();
+  const Micros took = f.net.now() - t0;
+  // 0.5 s start delay + 2 s of play (120 frames) + a few round trips of about 25 ms; the flush timeout is 3 s.
+  CHECK(f.gs->match_count() == 0);
+  CHECK(took < 3'000'000);
+  f.run(1'000'000);
+  CHECK(f.gs->stats().results_sent == 1);
+  for (auto& p : f.players) CHECK(p.session->state() == session::ClientSession::State::Ended);
+}
+
 void registration_is_repeated_and_authenticated() {
   Fixture f({}, true);
   f.run(7'000'000);
@@ -403,6 +422,42 @@ void registration_is_repeated_and_authenticated() {
   CHECK(v && *v->find("control")->as_string() == "gameserver:9000" && *v->find("udp")->as_string() == "play.example:7000");
   CHECK(*v->find("max_matches")->as_int() == 16 && *v->find("matches")->as_int() == 0);
   CHECK(f.lobby->unauthorized == 0 && f.gs->stats().registrations_ok >= 3);
+  // A boot id that stays the same for the process, and the rooms it holds (none yet).
+  const std::string boot = *v->find("boot")->as_string();
+  CHECK(boot.size() == 16);
+  CHECK(v->find("rooms")->is_array() && v->find("rooms")->as_array()->empty());
+  auto last = json::parse(f.lobby->registrations.back());
+  CHECK(last && *last->find("boot")->as_string() == boot);
+}
+
+// The registration lists running rooms and rooms whose result is still being retried, so the lobby does not
+// fail a room before its result arrives; a room is unlisted once its result is delivered or given up on.
+void registration_lists_the_rooms_held() {
+  gameserver::GameServerConfig cfg;
+  cfg.max_result_tries = 20;  // the fixture retries every 0.5 s and registers every 2 s
+  Fixture f(std::move(cfg), true);
+  f.lobby->fail_results = 1000;
+  CHECK(f.status(f.call("POST", "/rooms", room_body("h1", {1, 2}, "{\"end_after\":120}"))) == 201);
+  f.add_player("h1", 1, 1);
+  f.add_player("h1", 2, 2);
+  auto listed = [&](const std::string& id) {
+    auto v = json::parse(f.lobby->registrations.back());
+    CHECK(v);
+    for (const auto& r : *v->find("rooms")->as_array()) {
+      if (*r.as_string() == id) return true;
+    }
+    return false;
+  };
+  f.run(2'500'000);
+  CHECK(f.gs->match_count() == 1 && listed("h1"));
+  for (int i = 0; i < 20'000 && f.gs->match_count() > 0; ++i) f.run(1000);
+  CHECK(f.gs->match_count() == 0);
+  f.run(2'500'000);  // the match ended; its result is still being retried
+  CHECK(f.gs->stats().results_dropped == 0 && !f.lobby->results.empty());
+  CHECK(listed("h1"));
+  f.run(15'000'000);  // given up on
+  CHECK(f.gs->stats().results_dropped == 1);
+  CHECK(!listed("h1"));
 }
 
 void results_are_retried_and_then_dropped() {
@@ -461,7 +516,9 @@ int main() {
   only_the_right_token_gets_a_seat();
   bad_joiners_are_closed();
   a_finished_match_reports_its_result();
+  a_finished_match_lets_go_once_the_clients_have_the_end();
   registration_is_repeated_and_authenticated();
+  registration_lists_the_rooms_held();
   results_are_retried_and_then_dropped();
   nobody_showing_up_and_everybody_leaving();
   std::puts("gameserver_test: ok");

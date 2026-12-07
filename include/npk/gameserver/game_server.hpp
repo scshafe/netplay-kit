@@ -14,8 +14,11 @@
 //      DELETE /rooms/<id>   204, or 404; ends the match without a result
 //      GET    /status       {"max_matches", "matches", "rooms": [...]}
 //  - To the lobby (when `lobby` is set): `POST /control/servers` every few seconds
-//    (control and UDP addresses, capacity, load), and `POST /control/rooms/<id>/result`
-//    when a match ends, retried for a while if the lobby does not answer.
+//    (control and UDP addresses, capacity, load, a boot id that is new each time the
+//    process starts, and the rooms it still holds: running, or ended with a result not
+//    yet delivered), and `POST /control/rooms/<id>/result` when a match ends, retried
+//    for a while if the lobby does not answer. The boot id and the room list let the
+//    lobby fail rooms the server lost, however fast it restarted.
 //
 // The game never appears here: `factory` makes a Simulation for a room of N
 // seats from the `options` the lobby passed on. Tokens and the secret are never
@@ -67,6 +70,9 @@ struct GameServerConfig {
 inline constexpr std::size_t kMinSecret = 16;
 inline constexpr std::size_t kMaxSeats = 16;
 inline constexpr std::size_t kMaxMatches = 100000;
+// A registration lists the rooms the server holds only up to this many (the lobby's body limit);
+// above it, the lobby relies on the boot id alone.
+inline constexpr std::size_t kMaxListedRooms = 1000;
 
 struct GameServerStats {
   std::uint64_t matches_started = 0;
@@ -147,6 +153,7 @@ class GameServer final : private session::MatchIo {
   std::string lobby_host_;
   transport::Micros next_register_ = 0, next_resolve_ = 0, now_ = 0;
   bool register_in_flight_ = false;
+  std::string boot_;  // new for each process: tells the lobby it restarted
   int registered_ = -1;  // -1 not tried yet, 0 failing, 1 working: for logging changes only
   GameServerStats stats_;
 };

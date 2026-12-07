@@ -61,9 +61,12 @@ start other containers.
   stack network that is accepted; before any public hosting the control and lobby
   APIs must sit behind TLS (a reverse proxy), which needs no change to the
   protocol. Game packets are a separate matter (design, Security).
-- A game server restart loses its matches. The lobby sees the registration
-  lapse and marks those rooms failed. Reconnecting into a running match is not
-  part of this decision.
+- A game server restart loses its matches. The lobby marks those rooms failed
+  when the registration lapses, or at once when the server comes back with a new
+  boot id; it also fails a room the server stops listing in its registrations
+  (amended 2026-12-07 for review defect D2: a restart quicker than the lapse
+  went unnoticed). Reconnecting into a running match is not part of this
+  decision (see 0006).
 - The `Simulation` interface gains an optional end-of-match report
   (`finished()`, `result_json()`), so the server can decide when a match is
   over and what to tell the lobby without knowing the game.
