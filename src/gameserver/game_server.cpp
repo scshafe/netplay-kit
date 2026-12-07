@@ -85,8 +85,7 @@ std::unique_ptr<GameServer> GameServer::create(transport::Link& link, GameServer
   if (!self->cfg_.lobby.empty()) {
     auto hp = http::parse_host_port(self->cfg_.lobby, 80);
     if (!hp) return fail("lobby address is not host:port");
-    self->lobby_host_ = hp->host + ":" + std::to_string(hp->port);
-    self->lobby_addr_ = http::resolve(hp->host, hp->port);
+    self->lobby_host_ = hp->host + ":" + std::to_string(hp->port);  // looked up from update(), off the loop
   }
   return gs;
 }
@@ -311,9 +310,13 @@ void GameServer::update(Micros now) {
 
 void GameServer::pump_lobby(Micros now) {
   if (cfg_.lobby.empty()) return;
-  if (now >= next_resolve_ && !lobby_addr_) {
+  // The lookup runs on a helper thread: a slow or hung resolver must not stop the matches (review defect D5).
+  if (now >= next_resolve_ && !lobby_addr_ && !lobby_lookup_.running()) {
     next_resolve_ = now + 30'000'000;
-    if (auto hp = http::parse_host_port(cfg_.lobby, 80)) lobby_addr_ = http::resolve(hp->host, hp->port);
+    if (auto hp = http::parse_host_port(cfg_.lobby, 80)) lobby_lookup_.start(hp->host, hp->port, cfg_.resolve);
+  }
+  if (std::optional<transport::Address> found; lobby_lookup_.poll(found)) {
+    lobby_addr_ = found;
     if (!lobby_addr_ && registered_ != 0) {
       say("cannot find the lobby's address");
       registered_ = 0;

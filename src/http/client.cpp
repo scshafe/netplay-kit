@@ -11,6 +11,8 @@
 #include <cerrno>
 #include <charconv>
 #include <cstring>
+#include <mutex>
+#include <thread>
 
 #include "../transport/sockaddr.hpp"
 
@@ -172,6 +174,39 @@ std::optional<Address> resolve(std::string_view host, std::uint16_t port) {
   }
   ::freeaddrinfo(res);
   return best;
+}
+
+struct Lookup::State {
+  std::mutex m;
+  bool done = false;
+  std::optional<Address> addr;
+};
+
+void Lookup::start(const std::string& host, std::uint16_t port, const ResolveFn& fn) {
+  state_ = std::make_shared<State>();
+  if (auto a = Address::parse(host, port)) {  // a literal needs no lookup
+    state_->addr = a;
+    state_->done = true;
+    return;
+  }
+  ResolveFn resolver = fn ? fn : ResolveFn([](const std::string& h, std::uint16_t p) { return resolve(h, p); });
+  std::thread([st = state_, resolver = std::move(resolver), host, port] {
+    auto a = resolver(host, port);
+    const std::lock_guard<std::mutex> lock(st->m);
+    st->addr = a;
+    st->done = true;
+  }).detach();
+}
+
+bool Lookup::poll(std::optional<Address>& out) {
+  if (!state_) return false;
+  {
+    const std::lock_guard<std::mutex> lock(state_->m);
+    if (!state_->done) return false;
+    out = state_->addr;
+  }
+  state_.reset();
+  return true;
 }
 
 std::optional<HostPort> parse_host_port(std::string_view t, std::uint16_t default_port) {

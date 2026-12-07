@@ -4,10 +4,13 @@
 // each other. One request per connection, answered through a callback from
 // update(). Every request has a deadline for the whole exchange; a response is
 // bounded like a request (http.hpp Limits). Addresses are IP literals or names
-// resolved with `resolve()` (which can block briefly on DNS).
+// resolved with `resolve()` (which blocks on DNS) or, from a loop that must not
+// stop, with a `Lookup` (which does not).
 
 #include <functional>
 #include <list>
+#include <memory>
+#include <optional>
 #include <string>
 
 #include "npk/http/http.hpp"
@@ -67,6 +70,27 @@ class Client {
 // Resolves a host name or IP literal (IPv4 preferred). Blocks for the lookup; the
 // name must be a plain host name (letters, digits, '-', '.').
 std::optional<transport::Address> resolve(std::string_view host, std::uint16_t port);
+
+// How a name is turned into an address: resolve() unless a test supplies another.
+using ResolveFn = std::function<std::optional<transport::Address>(const std::string& host, std::uint16_t port)>;
+
+// One name lookup that never blocks its caller (review defect D5). An IP literal is answered at
+// once; a name is looked up on a helper thread, and poll() says when it is done. Destroying a
+// Lookup that is still running abandons it: the thread finishes on its own and its answer is
+// dropped. A caller keeps at most one running per name, so a hung resolver costs one thread per
+// name, not one per try.
+class Lookup {
+ public:
+  Lookup() = default;
+  void start(const std::string& host, std::uint16_t port, const ResolveFn& fn = {});
+  bool running() const { return state_ != nullptr; }
+  // True once, when the answer is in; `out` is then the address, or nullopt if there is none.
+  bool poll(std::optional<transport::Address>& out);
+
+ private:
+  struct State;
+  std::shared_ptr<State> state_;
+};
 
 // "host:port" or "[v6]:port" or "http://host:port[/]" into its parts. No other URL forms.
 struct HostPort {

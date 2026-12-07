@@ -45,6 +45,8 @@ add_library(netplay_kit
   src/transport/udp_socket.cpp
   src/transport/wire.cpp)
 add_library(npk::netplay_kit ALIAS netplay_kit)
+find_package(Threads REQUIRED)  # http::Lookup resolves names on a helper thread
+target_link_libraries(netplay_kit PUBLIC Threads::Threads)
 target_include_directories(netplay_kit PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>)

@@ -18,10 +18,10 @@ COPY apps apps
 COPY examples examples
 # g++ directly: the image's cmake is older than the project's 3.28.
 RUN mkdir /obj && cd /obj \
-    && find /src/src -name '*.cpp' | xargs -P 4 -n 1 sh -c 'g++ -std=c++20 -O2 -Wall -Wextra -I/src/include -I/src/src -c "$0" -o "$(echo "$0" | tr / _).o"' \
+    && find /src/src -name '*.cpp' | xargs -P 4 -n 1 sh -c 'g++ -std=c++20 -O2 -pthread -Wall -Wextra -I/src/include -I/src/src -c "$0" -o "$(echo "$0" | tr / _).o"' \
     && ar rcs /libnpk.a /obj/*.o
-RUN g++ -std=c++20 -O2 -static-libstdc++ -static-libgcc -Wall -Wextra -I/src/include -I/src/examples/toy -o /npk-lobby /src/apps/npk_lobby.cpp /libnpk.a \
-    && g++ -std=c++20 -O2 -static-libstdc++ -static-libgcc -Wall -Wextra -I/src/include -I/src/examples/toy -o /toy-gameserver /src/examples/toy/toy_gameserver.cpp /libnpk.a
+RUN g++ -std=c++20 -O2 -static-libstdc++ -static-libgcc -pthread -Wall -Wextra -I/src/include -I/src/examples/toy -o /npk-lobby /src/apps/npk_lobby.cpp /libnpk.a \
+    && g++ -std=c++20 -O2 -static-libstdc++ -static-libgcc -pthread -Wall -Wextra -I/src/include -I/src/examples/toy -o /toy-gameserver /src/examples/toy/toy_gameserver.cpp /libnpk.a
 
 FROM debian:bookworm-slim@sha256:7ff6ba31527b9e336162fa061746c366c4b2032f4d2cff2078bea43f78efe3f8 AS lobby
 COPY --from=build /npk-lobby /npk-lobby
