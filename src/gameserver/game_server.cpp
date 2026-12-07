@@ -2,6 +2,8 @@
 
 #include <algorithm>
 
+#include "npk/util/random.hpp"
+
 namespace npk::gameserver {
 
 using http::Response;
@@ -50,7 +52,7 @@ std::string_view as_view(const std::array<std::uint8_t, session::msg::kTokenSize
 }  // namespace
 
 GameServer::GameServer(transport::Link& link, GameServerConfig config)
-    : server_(link, config.transport), cfg_(std::move(config)), client_() {}
+    : server_(link, config.transport), cfg_(std::move(config)), client_(), boot_(util::random_hex(8)) {}
 
 GameServer::~GameServer() = default;
 
@@ -323,6 +325,14 @@ void GameServer::pump_lobby(Micros now) {
     v.set("udp", cfg_.advertise_udp);
     v.set("max_matches", static_cast<std::int64_t>(cfg_.max_matches));
     v.set("matches", static_cast<std::int64_t>(rooms_.size()));
+    v.set("boot", boot_);
+    if (rooms_.size() + results_.size() <= kMaxListedRooms) {
+      // Rooms with a result still on its way are held too: the lobby must wait for the result.
+      json::Value held = json::Value(json::Value::Array{});
+      for (const auto& kv : rooms_) held.push_back(kv.first);
+      for (const PendingResult& p : results_) held.push_back(p.room);
+      v.set("rooms", held);
+    }
     http::OutgoingRequest q = base;
     q.method = "POST";
     q.path = "/control/servers";

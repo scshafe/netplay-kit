@@ -216,7 +216,11 @@ server with room (most free first, skipping ones that refused or failed
 recently), POSTs the room with fresh per-seat tokens, and tries the next on a
 409 or an error; with none left the room goes back to open with
 `"error": "no_server"`. A server whose heartbeat lapses (20 s) fails its rooms
-as `server_lost`. `GET /api/rooms/<id>?since=V&wait=S` is the push channel: a
+as `server_lost`. Each heartbeat also carries a boot id, new for each process,
+and the ids of the rooms the server still holds (running, or with a result not
+yet delivered): a new boot id fails the old process's rooms at once, and a room
+missing from two heartbeats in a row is failed too, so a fast restart or a
+dropped result never strands a room or its slot. `GET /api/rooms/<id>?since=V&wait=S` is the push channel: a
 long-poll held up to 25 s, answered when the room's version changes. Limits:
 256 rooms, 512 held polls, 64 per room, a token bucket on writes per source
 address, names and options bounded, seats not seen for 45 s freed, empty rooms
