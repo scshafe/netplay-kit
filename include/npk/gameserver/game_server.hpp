@@ -47,7 +47,8 @@ struct GameServerConfig {
   SimulationFactory factory;
   std::string control_secret;  // required, at least kMinSecret bytes
   transport::Address control_bind = transport::Address::any_v4(9000);
-  std::size_t max_matches = 16;
+  std::size_t max_matches = 16;  // at most kMaxMatches
+  // transport.max_connections is raised, if needed, to max_matches * kMaxSeats + max_unjoined.
   transport::ServerConfig transport{};
   session::MatchConfig match{};
   http::ServerConfig control_http{};
@@ -69,6 +70,7 @@ struct GameServerConfig {
 
 inline constexpr std::size_t kMinSecret = 16;
 inline constexpr std::size_t kMaxSeats = 16;
+inline constexpr std::size_t kMaxMatches = 100000;
 // A registration lists the rooms the server holds only up to this many (the lobby's body limit);
 // above it, the lobby relies on the boot id alone.
 inline constexpr std::size_t kMaxListedRooms = 1000;
