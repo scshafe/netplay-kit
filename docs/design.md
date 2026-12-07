@@ -218,8 +218,10 @@ recently), POSTs the room with fresh per-seat tokens, and tries the next on a
 `"error": "no_server"`. A server whose heartbeat lapses (20 s) fails its rooms
 as `server_lost`. `GET /api/rooms/<id>?since=V&wait=S` is the push channel: a
 long-poll held up to 25 s, answered when the room's version changes. Limits:
-256 rooms, 512 held polls, 64 per room, a token bucket on writes per source
-address, names and options bounded, seats not seen for 45 s freed, empty rooms
+256 rooms, 512 held polls, 64 per room, a token bucket on writes (per seat for
+requests with a valid seat secret, per source address for the rest; `/me` with a
+valid secret is not counted, and forwarded headers are not trusted: decision
+0007), names and options bounded, seats not seen for 45 s freed, empty rooms
 removed after two minutes, finished ones after ten.
 
 **Room options.** A room may carry `options`, set once in `POST /api/rooms`: a JSON

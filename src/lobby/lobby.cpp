@@ -90,7 +90,7 @@ const char* state_name(int s) {
 Lobby::Lobby(const LobbyConfig& c)
     : cfg_(c),
       client_(http::ClientConfig{.timeout = c.assign_timeout}),
-      writes_(1024, c.writes_per_second, c.write_burst) {
+      writes_(4096, c.writes_per_second, c.write_burst) {
   util::random_bytes(rate_key_);
 }
 
@@ -164,8 +164,14 @@ Response Lobby::serve_static(const Request& r) const {
 Response Lobby::route_api(const Request& r, const std::vector<std::string>& seg, http::Responder rs,
                           const transport::Address& peer, bool& deferred) {
   if (r.method != "GET" && r.method != "HEAD") {
-    std::uint64_t h = transport::siphash24(rate_key_, std::span<const std::uint8_t>(peer.ip));
-    if (!writes_.take(h, now_)) {
+    // Writes are limited per seat when they present a valid seat secret, else per source address
+    // (docs/decisions/0007-lobby-write-limit.md). Forwarded headers are never trusted. /me with a
+    // valid secret changes nothing but the seat's last-seen time, like a GET of the room, so it is free.
+    const Seat* seat = nullptr;
+    if (seg.size() == 4 && seg[1] == "rooms" && seg[3] != "join" && session::msg::valid_room_id(seg[2])) {
+      if (const auto it = rooms_.find(seg[2]); it != rooms_.end()) seat = seat_for(it->second, r);
+    }
+    if (!(seat && seg[3] == "me") && !take_write(peer, seat)) {
       ++stats_.rate_limited;
       Response limited = error(429, "slow down");
       limited.headers.emplace_back("Retry-After", "2");
@@ -279,6 +285,21 @@ void Lobby::changed(Room& room) {
     --waiters_;
   }
   room.waiters.clear();
+}
+
+bool Lobby::take_write(const transport::Address& peer, const Seat* seat) {
+  std::uint64_t h;
+  if (seat) {
+    // A one-byte domain tag keeps seat keys and address keys apart.
+    std::string key = "s" + seat->secret;
+    h = transport::siphash24(rate_key_, std::span(reinterpret_cast<const std::uint8_t*>(key.data()), key.size()));
+  } else {
+    std::uint8_t key[1 + sizeof(peer.ip)];
+    key[0] = 'a';
+    std::copy(std::begin(peer.ip), std::end(peer.ip), key + 1);
+    h = transport::siphash24(rate_key_, std::span<const std::uint8_t>(key));
+  }
+  return writes_.take(h, now_);
 }
 
 Lobby::Seat* Lobby::seat_for(Room& room, const Request& r) {
