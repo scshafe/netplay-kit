@@ -446,6 +446,61 @@ void writes_are_rate_limited_per_address() {
   CHECK(w.post("/api/rooms", "{\"name\":\"again\"}").status == 201);
 }
 
+// Every request in these tests comes from 127.0.0.1, as every player does behind a reverse proxy such
+// as `tailscale serve` (review defect D1): seats must not share one bucket, and /me must not count.
+void many_players_behind_one_address() {
+  lobby::LobbyConfig cfg;
+  cfg.write_burst = 5;
+  cfg.writes_per_second = 0.5;
+  World w(cfg);
+  const auto room = w.make_room("proxy", 3);
+  const auto a = w.join(room, "a");
+  const auto b = w.join(room, "b");
+  const auto c = w.join(room, "c");
+  // The address has spent 4 of its 5: waiting players polling /me far beyond any burst are never refused.
+  for (int i = 0; i < 60; ++i) {
+    for (const auto* s : {&a, &b, &c}) CHECK(w.post("/api/rooms/" + room + "/me", "", s->secret).status == 200);
+    w.run(100'000);
+  }
+  // A seat's own writes are limited per seat: one seat spending its burst leaves the others theirs.
+  int limited = 0;
+  for (int i = 0; i < 12; ++i) {
+    const int st = w.post("/api/rooms/" + room + "/ready", "{\"ready\":false}", a.secret).status;
+    CHECK(st == 200 || st == 429);
+    limited += st == 429;
+  }
+  CHECK(limited >= 4);
+  CHECK(w.post("/api/rooms/" + room + "/ready", "{\"ready\":false}", b.secret).status == 200);
+  // A secret that matches no seat, /me included, is limited per address: guessing is not free.
+  int guesses_limited = 0;
+  for (int i = 0; i < 12; ++i) {
+    const int st = w.post("/api/rooms/" + room + "/me", "", "00112233445566778899aabbccddeeff").status;
+    CHECK(st == 401 || st == 429);
+    guesses_limited += st == 429;
+  }
+  CHECK(guesses_limited >= 4);
+  // ...and that spent address bucket does not touch the seats.
+  CHECK(w.post("/api/rooms/" + room + "/me", "", c.secret).status == 200);
+  CHECK(w.post("/api/rooms/" + room + "/ready", "{\"ready\":true}", c.secret).status == 200);
+  // Forwarded headers are not trusted: requests that each claim a different client still share the
+  // address's bucket (were the header trusted, each would have a fresh burst of 5 and none would be refused).
+  int spoofs_limited = 0;
+  for (int i = 0; i < 8; ++i) {
+    http::OutgoingRequest q;
+    q.method = "POST";
+    q.path = "/api/rooms";
+    q.body = "{\"name\":\"spoof\"}";
+    q.headers.emplace_back("X-Forwarded-For", "10.9.8." + std::to_string(i + 1));
+    q.headers.emplace_back("Forwarded", "for=10.9.8." + std::to_string(i + 1));
+    std::optional<http::Result> got;
+    CHECK(w.caller.request(w.lobby->address(), "lobby", q, w.net.now(), [&](const http::Result& r) { got = r; }));
+    for (int k = 0; k < 6000 && !got; ++k) w.step();
+    CHECK(got && got->ok);
+    spoofs_limited += got->status == 429;
+  }
+  CHECK(spoofs_limited >= 4);
+}
+
 void absent_players_and_stale_rooms_are_cleaned_up() {
   lobby::LobbyConfig cfg;
   cfg.seat_presence = 3'000'000;
@@ -616,6 +671,7 @@ int main() {
   a_lost_server_fails_its_rooms();
   the_control_side_is_authenticated_and_checked();
   writes_are_rate_limited_per_address();
+  many_players_behind_one_address();
   absent_players_and_stale_rooms_are_cleaned_up();
   the_home_page();
   a_site_directory_replaces_the_page();

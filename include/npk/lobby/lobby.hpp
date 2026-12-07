@@ -65,7 +65,9 @@ struct LobbyConfig {
   transport::Micros idle_room_ttl = 1'800'000'000;
   transport::Micros finished_ttl = 600'000'000;
   transport::Micros max_wait = 25'000'000;
-  // Per source address: requests that change something (a token bucket).
+  // Requests that change something (a token bucket), per seat for those with a valid seat secret and
+  // per source address for the rest; POST /me with a valid secret is not counted. Forwarded headers are
+  // not trusted (docs/decisions/0007-lobby-write-limit.md).
   double writes_per_second = 2;
   double write_burst = 20;
   // The home page (site.hpp): what it says, and optionally a directory of files that replace the default page's.
@@ -145,6 +147,7 @@ class Lobby {
   http::Response register_server(const http::Request& r);
   http::Response room_result(Room& room, const http::Request& r);
   Seat* seat_for(Room& room, const http::Request& r);
+  bool take_write(const transport::Address& peer, const Seat* seat);
   json::Value room_view(const Room& room) const;
   json::Value summary(const Room& room) const;
   void changed(Room& room);
