@@ -373,6 +373,25 @@ void a_finished_match_reports_its_result() {
   CHECK(f.status(f.call("POST", "/rooms", room_body("g2", {3, 4}))) == 201);
 }
 
+// Review defect D3: the server ignored every message once the game was over, so the clients' acknowledgements
+// of the last frames never counted and every match lingered for the whole flush timeout (3 s) before it ended,
+// reported its result and let its clients go.
+void a_finished_match_lets_go_once_the_clients_have_the_end() {
+  Fixture f({}, true);
+  CHECK(f.status(f.call("POST", "/rooms", room_body("e1", {1, 2}, "{\"end_after\":120}"))) == 201);
+  f.add_player("e1", 1, 1);
+  f.add_player("e1", 2, 2);
+  const Micros t0 = f.net.now();
+  while (f.gs->match_count() > 0 && f.net.now() - t0 < 10'000'000) f.step();
+  const Micros took = f.net.now() - t0;
+  // 0.5 s start delay + 2 s of play (120 frames) + a few round trips of about 25 ms; the flush timeout is 3 s.
+  CHECK(f.gs->match_count() == 0);
+  CHECK(took < 3'000'000);
+  f.run(1'000'000);
+  CHECK(f.gs->stats().results_sent == 1);
+  for (auto& p : f.players) CHECK(p.session->state() == session::ClientSession::State::Ended);
+}
+
 void registration_is_repeated_and_authenticated() {
   Fixture f({}, true);
   f.run(7'000'000);
@@ -474,6 +493,7 @@ int main() {
   only_the_right_token_gets_a_seat();
   bad_joiners_are_closed();
   a_finished_match_reports_its_result();
+  a_finished_match_lets_go_once_the_clients_have_the_end();
   registration_is_repeated_and_authenticated();
   registration_lists_the_rooms_held();
   results_are_retried_and_then_dropped();
