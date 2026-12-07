@@ -492,6 +492,7 @@ void Lobby::assign(Room& room, std::string body, std::vector<std::string> tried)
     if (res.ok && res.status == 201) {
       rm.state = State::Playing;
       rm.server = key;
+      rm.missing = 0;
       if (sit != servers_.end()) ++sit->second.assigned;
       ++stats_.rooms_started;
       say("room " + id + " playing on " + key);
@@ -530,6 +531,10 @@ Response Lobby::register_server(const Request& r) {
   if (!udp || !udp->as_string() || !valid_label(*udp->as_string(), 255)) return error(400, "bad udp address");
   if (!max || !max->as_int() || *max->as_int() < 1 || *max->as_int() > 100000) return error(400, "bad max_matches");
   if (!matches || !matches->as_int() || *matches->as_int() < 0) return error(400, "bad matches");
+  const json::Value* boot = body->find("boot");
+  if (boot && (!boot->as_string() || !valid_game(*boot->as_string()))) return error(400, "bad boot");
+  const json::Value* held = body->find("rooms");
+  if (held && !held->is_array()) return error(400, "bad rooms");
   const std::string key = *control->as_string();
   if (!servers_.count(key) && servers_.size() >= 64) return error(503, "too many game servers");
   GameServer& g = servers_[key];
@@ -539,7 +544,41 @@ Response Lobby::register_server(const Request& r) {
   g.max_matches = *max->as_int();
   g.matches = *matches->as_int();
   g.seen = now_;
+  // A new process lost every match the old one held, however quickly it came back (review defect D2).
+  const bool restarted = boot && !g.boot.empty() && g.boot != *boot->as_string();
+  if (boot) g.boot = *boot->as_string();
+  if (restarted) say("game server " + key + " restarted: its rooms are lost");
+  std::vector<std::string_view> listed;
+  if (held) {
+    for (const json::Value& id : *held->as_array()) {
+      if (id.as_string()) listed.push_back(*id.as_string());
+    }
+  }
+  for (auto& kv : rooms_) {
+    Room& room = kv.second;
+    if (room.state != State::Playing || room.server != key) continue;
+    if (restarted) {
+      lose_room(room);
+    } else if (held) {
+      // A registration may have left the server before the room was made there, so one miss proves
+      // nothing; the next one was sent after the lobby had this one's answer, so after the room existed.
+      const bool there = std::find(listed.begin(), listed.end(), std::string_view(room.id)) != listed.end();
+      room.missing = there ? 0 : room.missing + 1;
+      if (room.missing >= 2) lose_room(room);
+    }
+  }
   return ok_json(json::Value(json::Value::Object{}));
+}
+
+// The game server no longer holds the room's match: it ends without a result, and its slot is free.
+void Lobby::lose_room(Room& room) {
+  room.result = json::Value(json::Value::Object{});
+  room.result.set("outcome", "server_lost");
+  room.state = State::Finished;
+  room.finished_at = now_;
+  if (const auto sit = servers_.find(room.server); sit != servers_.end() && sit->second.assigned > 0) --sit->second.assigned;
+  for (Seat& s : room.seats) s.token.clear();
+  changed(room);
 }
 
 Response Lobby::room_result(Room& room, const Request& r) {
@@ -610,14 +649,7 @@ void Lobby::update(Micros now) {
       if ((empty && now - room.empty_since > cfg_.empty_room_ttl) || now - room.activity > cfg_.idle_room_ttl) gone.push_back(kv.first);
     } else if (room.state == State::Playing) {
       const auto sit = servers_.find(room.server);
-      if (sit == servers_.end() || now - sit->second.seen > cfg_.server_ttl) {
-        room.result = json::Value(json::Value::Object{});
-        room.result.set("outcome", "server_lost");
-        room.state = State::Finished;
-        room.finished_at = now;
-        for (Seat& s : room.seats) s.token.clear();
-        changed(room);
-      }
+      if (sit == servers_.end() || now - sit->second.seen > cfg_.server_ttl) lose_room(room);
     } else if (room.state == State::Finished && now - room.finished_at > cfg_.finished_ttl) {
       gone.push_back(kv.first);
     }

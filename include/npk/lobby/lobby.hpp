@@ -24,7 +24,11 @@
 //        -> {"state", "options"}; while playing also {"server": {"udp"}, "room_id", "token", "seat"}: what a
 //           client needs for the game server's Join. Only that seat's own token.
 // Game server API (Bearer control secret):
-//   POST /control/servers                {"control", "udp", "max_matches", "matches"}
+//   POST /control/servers                {"control", "udp", "max_matches", "matches", "boot"?, "rooms"?}
+//        "boot": an id new for each game-server process; when it changes, the rooms playing there are
+//        failed as server_lost at once. "rooms": the ids the server still holds; a room playing there
+//        that is missing from two registrations in a row is failed the same way. Both are optional
+//        (older game servers send neither and are only timed out).
 //   POST /control/rooms/<id>/result      {"outcome", "frames", "joined", "result"}
 //
 // Room states: open -> starting (all seats taken and ready; assigning) -> playing
@@ -120,6 +124,7 @@ class Lobby {
     std::uint64_t version = 1;
     std::string error;
     std::string server;  // key of the game server it was assigned to
+    int missing = 0;     // registrations in a row from that server that did not list it
     json::Value result;
     transport::Micros created = 0, activity = 0, empty_since = 0, finished_at = 0;
     std::vector<Waiter> waiters;
@@ -131,6 +136,7 @@ class Lobby {
     std::optional<transport::Address> addr;
     transport::Micros resolved = 0;
     std::int64_t assigned = 0;  // rooms the lobby has sent there that have not reported back
+    std::string boot;           // the process's id from its last registration, if it sends one
   };
 
   explicit Lobby(const LobbyConfig& c);
@@ -154,6 +160,7 @@ class Lobby {
   void maybe_start(Room& room);
   void assign(Room& room, std::string body, std::vector<std::string> tried);
   void fail_assignment(Room& room, std::string_view why);
+  void lose_room(Room& room);
   void remove_room(const std::string& id);
   GameServer* pick_server(const std::vector<std::string>& tried);
   std::string new_id();

@@ -404,6 +404,81 @@ void a_lost_server_fails_its_rooms() {
   CHECK(*v.body.find("state")->as_string() == "finished" && *v.body.find("result")->find("outcome")->as_string() == "server_lost");
 }
 
+// Review defect D2: a game server that restarts faster than server_ttl used to leave its rooms playing for
+// ever, each holding a slot. Its new boot id now fails them at once.
+void a_restarted_server_fails_its_rooms() {
+  World w;  // server_ttl is the default 20 s: everything here happens well inside it
+  FakeServer s(201);
+  w.fakes.push_back(&s);
+  auto reg = [&](const std::string& boot, const std::string& rooms) {
+    return w.control("/control/servers", "{\"control\":\"" + s.control() +
+                                             "\",\"udp\":\"fake:7000\",\"max_matches\":1,\"matches\":0,\"boot\":\"" + boot +
+                                             "\",\"rooms\":" + rooms + "}").status;
+  };
+  CHECK(reg("first", "[]") == 200);
+  const auto room = w.make_room("r1", 1);
+  w.ready(room, w.join(room, "ann"));
+  w.run(300'000);
+  CHECK(w.state(room) == "playing");
+  CHECK(reg("first", "[\"" + room + "\"]") == 200);
+  CHECK(w.state(room) == "playing");
+  // The capacity is taken: another room finds no server.
+  const auto other = w.make_room("r2", 1);
+  w.ready(other, w.join(other, "bob"));
+  w.run(300'000);
+  CHECK(w.state(other) == "open");
+  // The process restarts within a second.
+  CHECK(reg("second", "[]") == 200);
+  auto v = w.call("GET", "/api/rooms/" + room);
+  CHECK(*v.body.find("state")->as_string() == "finished" && *v.body.find("result")->find("outcome")->as_string() == "server_lost");
+  // ...and the slot is free again.
+  const auto third = w.make_room("r3", 1);
+  w.ready(third, w.join(third, "cat"));
+  w.run(300'000);
+  CHECK(w.state(third) == "playing");
+  // Bad values are refused.
+  CHECK(w.control("/control/servers", "{\"control\":\"" + s.control() +
+                                          "\",\"udp\":\"u:1\",\"max_matches\":1,\"matches\":0,\"boot\":\"Not ok!\"}").status == 400);
+  CHECK(w.control("/control/servers", "{\"control\":\"" + s.control() +
+                                          "\",\"udp\":\"u:1\",\"max_matches\":1,\"matches\":0,\"rooms\":{}}").status == 400);
+}
+
+// A room the server no longer lists (its result was given up on, say) is failed after two registrations in a
+// row without it; one miss is not enough, because a registration can cross the assignment on the wire.
+void a_room_the_server_no_longer_holds_is_failed() {
+  World w;
+  FakeServer s(201);
+  w.fakes.push_back(&s);
+  auto reg = [&](const std::string& rooms) {
+    return w.control("/control/servers", "{\"control\":\"" + s.control() +
+                                             "\",\"udp\":\"fake:7000\",\"max_matches\":1,\"matches\":0,\"boot\":\"b1\",\"rooms\":" +
+                                             rooms + "}").status;
+  };
+  CHECK(reg("[]") == 200);
+  const auto room = w.make_room("r1", 1);
+  w.ready(room, w.join(room, "ann"));
+  w.run(300'000);
+  CHECK(w.state(room) == "playing");
+  CHECK(reg("[]") == 200);  // sent before the room was made there
+  CHECK(w.state(room) == "playing");
+  CHECK(reg("[\"" + room + "\"]") == 200);
+  CHECK(reg("[]") == 200);  // a miss after a sighting starts the count again
+  CHECK(w.state(room) == "playing");
+  CHECK(reg("[\"other\"]") == 200);
+  auto v = w.call("GET", "/api/rooms/" + room);
+  CHECK(*v.body.find("state")->as_string() == "finished" && *v.body.find("result")->find("outcome")->as_string() == "server_lost");
+  const auto next = w.make_room("r2", 1);
+  w.ready(next, w.join(next, "bob"));
+  w.run(300'000);
+  CHECK(w.state(next) == "playing");
+  // A server that sends no list (an older one) is only timed out, as before.
+  CHECK(w.control("/control/servers", "{\"control\":\"" + s.control() +
+                                          "\",\"udp\":\"fake:7000\",\"max_matches\":1,\"matches\":1}").status == 200);
+  CHECK(w.control("/control/servers", "{\"control\":\"" + s.control() +
+                                          "\",\"udp\":\"fake:7000\",\"max_matches\":1,\"matches\":1}").status == 200);
+  CHECK(w.state(next) == "playing");
+}
+
 void the_control_side_is_authenticated_and_checked() {
   World w;
   FakeServer s(201);
@@ -669,6 +744,8 @@ int main() {
   no_server_then_a_server();
   failing_over_between_servers();
   a_lost_server_fails_its_rooms();
+  a_restarted_server_fails_its_rooms();
+  a_room_the_server_no_longer_holds_is_failed();
   the_control_side_is_authenticated_and_checked();
   writes_are_rate_limited_per_address();
   many_players_behind_one_address();
