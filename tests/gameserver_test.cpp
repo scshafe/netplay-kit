@@ -1,9 +1,11 @@
 // The game server over a simulated UDP network (for the matches) and real
 // loopback TCP (for the control API and the fake lobby), all stepped together.
 
+#include <algorithm>
 #include <cstdio>
 #include <functional>
 #include <map>
+#include <memory>
 
 #include <atomic>
 #include <chrono>
@@ -85,7 +87,7 @@ struct Fixture {
   explicit Fixture(gameserver::GameServerConfig cfg = {}, bool with_lobby = false) : net(5) {
     net.set_default_conditions({.delay = 10'000, .jitter = 3'000});
     link = net.make_link(kServer);
-    if (!cfg.factory) {
+    if (!cfg.factory && !cfg.match_factory) {
       cfg.factory = [](std::size_t n, const json::Value& o) -> std::unique_ptr<session::Simulation> {
         if (n > ToyGame::kMaxPlayers) return nullptr;
         if (const auto* bad = o.find("refuse"); bad && bad->as_bool().value_or(false)) return nullptr;
@@ -172,6 +174,118 @@ struct Fixture {
 };
 
 using Players = std::vector<Fixture::Player>;
+
+// ---- a toy hosted match (request 0001 from cosmic-frontier) ----
+//
+// Not the rollback match: it echoes every message back to its sender, steps at
+// 60 Hz from the first seated player, and ends after "end_after" steps, when
+// everyone has left, or when nobody came. A dropped player may return to its
+// seat while the match runs. Its state is shared with the test so the seating
+// and the echoes can be checked from outside.
+
+struct EchoState {
+  std::size_t seats = 0;
+  std::vector<std::optional<transport::ConnectionId>> seated;
+  std::vector<bool> joined;
+  std::uint64_t steps = 0, echoes = 0, end_after = 0;
+  bool started = false, finished = false;
+  gameserver::HostedMatch::End end = gameserver::HostedMatch::End::None;
+  Micros next_step = 0, first_update = -1;
+};
+
+class EchoMatch final : public gameserver::HostedMatch {
+ public:
+  EchoMatch(session::MatchIo& io, std::size_t seats, const json::Value& options, std::shared_ptr<EchoState> st)
+      : io_(io), st_(std::move(st)) {
+    st_->seats = seats;
+    st_->seated.resize(seats);
+    st_->joined.resize(seats, false);
+    if (const auto* e = options.find("end_after"); e && e->as_int() && *e->as_int() > 0)
+      st_->end_after = static_cast<std::uint64_t>(*e->as_int());
+  }
+
+  bool add_player(transport::ConnectionId id, std::size_t seat) override {
+    if (seat >= st_->seats || st_->seated[seat]) return false;
+    st_->seated[seat] = id;
+    st_->joined[seat] = true;
+    return true;
+  }
+  bool seat_connected(std::size_t seat) const override { return seat < st_->seats && st_->seated[seat].has_value(); }
+  void remove_player(transport::ConnectionId id) override {
+    for (auto& s : st_->seated) {
+      if (s == id) s.reset();
+    }
+  }
+  void on_message(transport::ConnectionId id, const transport::Message& m) override {
+    if (!seat_of(id)) return;  // only a seated connection
+    ++st_->echoes;
+    if (m.channel == transport::Channel::Reliable) io_.send_reliable(id, m.data);
+    else io_.send_unreliable(id, m.data);
+  }
+  void update(Micros now) override {
+    if (st_->finished) return;
+    if (st_->first_update < 0) st_->first_update = now;
+    const bool any = std::any_of(st_->seated.begin(), st_->seated.end(),
+                                 [](const auto& s) { return s.has_value(); });
+    if (!st_->started) {
+      if (any) {
+        st_->started = true;
+        st_->next_step = now + 16'667;
+      } else if (now - st_->first_update >= 5'000'000) {
+        finish(End::NoShow);
+      }
+      return;
+    }
+    if (!any) {
+      finish(End::Abandoned);
+      return;
+    }
+    while (!st_->finished && now >= st_->next_step) {
+      ++st_->steps;
+      st_->next_step += 16'667;
+      if (st_->end_after != 0 && st_->steps >= st_->end_after) finish(End::Completed);
+    }
+  }
+  std::optional<Micros> next_wake() const override {
+    if (st_->finished || !st_->started) return std::nullopt;
+    return st_->next_step;
+  }
+  bool done() const override { return st_->finished; }
+  End end() const override { return st_->end; }
+  std::uint64_t frames() const override { return st_->steps; }
+  bool seat_joined(std::size_t seat) const override { return seat < st_->seats && st_->joined[seat]; }
+  std::string result_json() const override {
+    return "{\"echoes\":" + std::to_string(st_->echoes) + ",\"steps\":" + std::to_string(st_->steps) + "}";
+  }
+
+ private:
+  void finish(End why) {
+    st_->finished = true;
+    st_->end = why;
+  }
+  std::optional<std::size_t> seat_of(transport::ConnectionId id) const {
+    for (std::size_t i = 0; i < st_->seated.size(); ++i) {
+      if (st_->seated[i] == id) return i;
+    }
+    return std::nullopt;
+  }
+  session::MatchIo& io_;
+  std::shared_ptr<EchoState> st_;
+};
+
+// One registry per fixture: the factory records each room's state in order.
+struct EchoRegistry {
+  std::vector<std::shared_ptr<EchoState>> rooms;
+};
+
+gameserver::MatchFactory echo_factory(std::shared_ptr<EchoRegistry> reg) {
+  return [reg](session::MatchIo& io, std::size_t seats, const json::Value& options) -> std::unique_ptr<gameserver::HostedMatch> {
+    if (const auto* bad = options.find("refuse"); bad && bad->as_bool().value_or(false)) return nullptr;
+    auto st = std::make_shared<EchoState>();
+    reg->rooms.push_back(st);
+    return std::make_unique<EchoMatch>(io, seats, options, st);
+  };
+}
 
 void creating_a_game_and_playing_it() {
   Fixture f;
@@ -547,6 +661,242 @@ void nobody_showing_up_and_everybody_leaving() {
   CHECK(*json::parse(f.lobby->results[1].second)->find("outcome")->as_string() == "abandoned");
 }
 
+// ---- hosted matches (request 0001 from cosmic-frontier) ----
+
+void exactly_one_factory_is_required() {
+  transport::SimNetwork net(1);
+  auto link = net.make_link(kServer);
+  gameserver::GameServerConfig cfg;
+  cfg.control_bind = Address::loopback_v4(0);
+  cfg.control_secret = kSecret;
+  std::string err;
+  CHECK(!gameserver::GameServer::create(*link, cfg, &err) && !err.empty());  // neither
+  cfg.factory = [](std::size_t, const json::Value&) { return std::unique_ptr<session::Simulation>(); };
+  cfg.match_factory = echo_factory(std::make_shared<EchoRegistry>());
+  CHECK(!gameserver::GameServer::create(*link, cfg, &err) && !err.empty());  // both
+  cfg.factory = nullptr;
+  CHECK(gameserver::GameServer::create(*link, cfg, &err));  // a match factory alone
+  cfg.max_seats = 0;
+  CHECK(!gameserver::GameServer::create(*link, cfg, &err));
+  cfg.max_seats = gameserver::kMaxSeatsLimit + 1;
+  CHECK(!gameserver::GameServer::create(*link, cfg, &err));
+  cfg.max_seats = gameserver::kMaxSeatsLimit;
+  CHECK(gameserver::GameServer::create(*link, cfg, &err));
+}
+
+void a_hosted_match_is_seated_by_token_and_reports_its_result() {
+  auto reg = std::make_shared<EchoRegistry>();
+  gameserver::GameServerConfig cfg;
+  cfg.match_factory = echo_factory(reg);
+  Fixture f(std::move(cfg), true);
+  CHECK(f.status(f.call("POST", "/rooms", room_body("h", {1, 2}, "{\"end_after\":240}"))) == 201);
+  CHECK(f.status(f.call("POST", "/rooms", room_body("h", {3, 4}))) == 409);  // exists, as today
+  CHECK(f.status(f.call("POST", "/rooms", room_body("no", {1, 2}, "{\"refuse\":true}"))) == 400);  // the match declines
+  // A wrong token and a room that does not exist fail as today.
+  Joiner bad(f, 1);
+  Joiner noroom(f, 2);
+  f.run(300'000);
+  bad.join("h", 99);
+  noroom.join("nope", 1);
+  f.run(300'000);
+  CHECK(f.gs->stats().joins_failed == 2);
+  Joiner a(f, 3);
+  f.run(300'000);
+  a.join("h", 1);
+  f.run(300'000);
+  auto st = reg->rooms[0];
+  CHECK(f.gs->stats().joins_ok == 1 && st->seated[0].has_value() && !st->seated[1].has_value());
+  // A seat already taken is refused while its connection holds it.
+  Joiner dup(f, 4);
+  f.run(300'000);
+  dup.join("h", 1);
+  f.run(300'000);
+  CHECK(f.gs->stats().joins_failed == 3);
+  Joiner b(f, 5);
+  f.run(300'000);
+  b.join("h", 2);
+  f.run(300'000);
+  CHECK(st->seated[1].has_value() && f.gs->stats().joins_ok == 2);
+  // A message from a seated connection goes to the match, and its answer comes back.
+  const std::vector<std::uint8_t> payload{9, 8, 7};
+  a.client->send_reliable(payload);
+  f.run(300'000);
+  bool echoed = false;
+  while (auto m = a.client->poll_message()) {
+    if (std::vector<std::uint8_t>(m->data.begin(), m->data.end()) == payload) echoed = true;
+  }
+  CHECK(echoed && st->echoes >= 1);
+  // The match ends; the result carries its own outcome, frames, joined and account.
+  for (int i = 0; i < 20'000 && f.gs->match_count() > 0; ++i) f.run(1000);
+  CHECK(f.gs->match_count() == 0);
+  f.run(1'000'000);  // the result's round trip to the lobby
+  CHECK(f.gs->stats().results_sent == 1);
+  CHECK(f.lobby->results.size() == 1 && f.lobby->results[0].first == "/control/rooms/h/result");
+  auto v = json::parse(f.lobby->results[0].second);
+  CHECK(v && *v->find("outcome")->as_string() == "completed");
+  CHECK(*v->find("frames")->as_int() == 240);
+  CHECK(v->find("joined")->as_array()->size() == 2 && *v->find("joined")->as_array()->at(0).as_bool() &&
+        *v->find("joined")->as_array()->at(1).as_bool());
+  CHECK(*v->find("result")->find("steps")->as_int() == 240 && *v->find("result")->find("echoes")->as_int() >= 1);
+  // The connections were let go.
+  CHECK(a.client->state() == transport::Client::State::Closed);
+  CHECK(b.client->state() == transport::Client::State::Closed);
+}
+
+void a_hosted_match_with_no_players_reports_no_show() {
+  auto reg = std::make_shared<EchoRegistry>();
+  gameserver::GameServerConfig cfg;
+  cfg.match_factory = echo_factory(reg);
+  Fixture f(std::move(cfg), true);
+  CHECK(f.status(f.call("POST", "/rooms", room_body("ns", {1, 2}))) == 201);
+  f.run(6'000'000);
+  CHECK(f.gs->match_count() == 0);
+  CHECK(f.lobby->results.size() == 1);
+  auto v = json::parse(f.lobby->results[0].second);
+  CHECK(v && *v->find("outcome")->as_string() == "no_show");
+  CHECK(*v->find("frames")->as_int() == 0);
+  CHECK(v->find("joined")->as_array()->size() == 2 && !*v->find("joined")->as_array()->at(0).as_bool() &&
+        !*v->find("joined")->as_array()->at(1).as_bool());
+}
+
+void a_hosted_match_lets_a_dropped_player_return() {
+  auto reg = std::make_shared<EchoRegistry>();
+  gameserver::GameServerConfig cfg;
+  cfg.match_factory = echo_factory(reg);
+  Fixture f(std::move(cfg));
+  CHECK(f.status(f.call("POST", "/rooms", room_body("r", {1, 2}, "{\"end_after\":600}"))) == 201);
+  Joiner a(f, 1);
+  Joiner b(f, 2);
+  f.run(300'000);
+  a.join("r", 1);
+  b.join("r", 2);
+  f.run(300'000);
+  auto st = reg->rooms[0];
+  CHECK(st->seated[0].has_value() && st->seated[1].has_value());
+  // The connection drops; the server tells the match, and the seat is free for its token again.
+  a.client->disconnect();
+  f.run(500'000);
+  CHECK(!st->seated[0].has_value() && st->seated[1].has_value());
+  Joiner a2(f, 3);
+  f.run(300'000);
+  a2.join("r", 1);
+  f.run(300'000);
+  CHECK(st->seated[0].has_value() && f.gs->stats().joins_ok == 3);  // the server did not refuse the late join
+  // Everyone gone: the match ends abandoned and the room is let go.
+  a2.client->disconnect();
+  b.client->disconnect();
+  f.run(500'000);
+  CHECK(st->finished && st->end == gameserver::HostedMatch::End::Abandoned);
+  CHECK(f.gs->match_count() == 0);
+
+  // The rollback adapter still refuses a join after the start (decision 0006's mechanism is separate).
+  Fixture r;
+  CHECK(r.status(r.call("POST", "/rooms", room_body("rb", {1, 2}))) == 201);
+  r.add_player("rb", 1, 1);
+  r.add_player("rb", 2, 2);
+  r.run(2'000'000);
+  r.players[0].session->disconnect();
+  r.run(1'000'000);
+  Joiner late(r, 9);
+  r.run(300'000);
+  late.join("rb", 1);
+  r.run(500'000);
+  CHECK(r.gs->stats().joins_ok == 2 && r.gs->stats().joins_failed == 1);
+}
+
+void rooms_are_bounded_by_max_seats() {
+  auto reg = std::make_shared<EchoRegistry>();
+  gameserver::GameServerConfig cfg;
+  cfg.match_factory = echo_factory(reg);
+  cfg.max_seats = gameserver::kMaxSeatsLimit;
+  cfg.transport.max_connections = 4;  // too small: create() must raise it for every seat (D4)
+  Fixture f(std::move(cfg));
+  std::vector<int> tokens;
+  for (int i = 1; i <= 64; ++i) tokens.push_back(i);
+  std::vector<int> toobig = tokens;
+  toobig.push_back(65);
+  CHECK(f.status(f.call("POST", "/rooms", room_body("big", tokens))) == 201);
+  CHECK(f.status(f.call("POST", "/rooms", room_body("toobig", toobig))) == 400);
+  // Every one of the 64 seats can connect and join.
+  std::vector<std::unique_ptr<Joiner>> js;
+  for (int i = 0; i < 64; ++i) js.push_back(std::make_unique<Joiner>(f, static_cast<std::uint8_t>(i + 1)));
+  f.run(1'000'000);
+  for (int i = 0; i < 64; ++i) js[static_cast<std::size_t>(i)]->join("big", i + 1);
+  f.run(1'000'000);
+  CHECK(f.gs->stats().joins_ok == 64);
+  CHECK(f.gs->transport().connection_count() == 64);
+  CHECK(reg->rooms[0]->seats == 64);
+  // The default is still 16, for either kind of factory.
+  std::vector<int> seventeen;
+  for (int i = 1; i <= 17; ++i) seventeen.push_back(i);
+  Fixture d;
+  CHECK(d.status(d.call("POST", "/rooms", room_body("d", seventeen))) == 400);
+  auto reg2 = std::make_shared<EchoRegistry>();
+  gameserver::GameServerConfig cfg2;
+  cfg2.match_factory = echo_factory(reg2);
+  Fixture d2(std::move(cfg2));
+  CHECK(d2.status(d2.call("POST", "/rooms", room_body("d", seventeen))) == 400);
+}
+
+void rollback_games_are_still_limited_to_16_seats() {
+  // A simulation that claims 17 players: the rollback protocol's own shape check
+  // refuses it, whatever max_seats allows. Only hosted matches use the higher limit.
+  struct WideSim final : session::Simulation {
+    std::size_t player_count() const override { return 17; }
+    std::size_t input_size() const override { return 2; }
+    void step(session::Frame, std::span<const std::uint8_t>) override {}
+    void snapshot(std::vector<std::uint8_t>& out) const override { out.clear(); }
+    bool restore(std::span<const std::uint8_t>) override { return true; }
+    std::uint64_t hash() const override { return 0; }
+  };
+  gameserver::GameServerConfig cfg;
+  cfg.max_seats = gameserver::kMaxSeatsLimit;
+  cfg.factory = [](std::size_t, const json::Value&) -> std::unique_ptr<session::Simulation> {
+    return std::make_unique<WideSim>();
+  };
+  Fixture f(std::move(cfg));
+  std::vector<int> tokens;
+  for (int i = 1; i <= 17; ++i) tokens.push_back(i);
+  CHECK(f.status(f.call("POST", "/rooms", room_body("wide", tokens))) == 400);
+  CHECK(f.gs->match_count() == 0);
+}
+
+void the_server_wakes_when_the_match_asks() {
+  Fixture f;
+  CHECK(!f.gs->next_wake());  // nothing asks
+  CHECK(f.status(f.call("POST", "/rooms", room_body("rb", {1, 2}))) == 201);
+  f.add_player("rb", 1, 1);
+  f.add_player("rb", 2, 2);
+  f.run(1'000'000);
+  CHECK(!f.gs->next_wake());  // a rollback match asks for nothing
+
+  auto reg = std::make_shared<EchoRegistry>();
+  gameserver::GameServerConfig cfg;
+  cfg.match_factory = echo_factory(reg);
+  Fixture h(std::move(cfg));
+  CHECK(!h.gs->next_wake());
+  CHECK(h.status(h.call("POST", "/rooms", room_body("w1", {1, 2}))) == 201);
+  CHECK(!h.gs->next_wake());  // not started: no preference yet
+  Joiner a(h, 1);
+  h.run(300'000);
+  a.join("w1", 1);
+  h.run(300'000);
+  auto st = reg->rooms[0];
+  CHECK(st->started);
+  auto w = h.gs->next_wake();
+  CHECK(w && *w == st->next_step);
+  // A second match that wants to wake sooner wins.
+  CHECK(h.status(h.call("POST", "/rooms", room_body("w2", {3, 4}))) == 201);
+  Joiner b(h, 2);
+  h.run(300'000);
+  b.join("w2", 3);
+  h.run(300'000);
+  auto st2 = reg->rooms[1];
+  CHECK(st2->started);
+  w = h.gs->next_wake();
+  CHECK(w && *w == std::min(st->next_step, st2->next_step));
+}
+
 }  // namespace
 
 int main() {
@@ -565,6 +915,13 @@ int main() {
   results_are_retried_and_then_dropped();
   a_slow_resolver_does_not_stop_the_matches();
   nobody_showing_up_and_everybody_leaving();
+  exactly_one_factory_is_required();
+  a_hosted_match_is_seated_by_token_and_reports_its_result();
+  a_hosted_match_with_no_players_reports_no_show();
+  a_hosted_match_lets_a_dropped_player_return();
+  rooms_are_bounded_by_max_seats();
+  rollback_games_are_still_limited_to_16_seats();
+  the_server_wakes_when_the_match_asks();
   std::puts("gameserver_test: ok");
   return 0;
 }

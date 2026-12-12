@@ -21,16 +21,19 @@
 //    lobby fail rooms the server lost, however fast it restarted.
 //
 // The game never appears here: `factory` makes a Simulation for a room of N
-// seats from the `options` the lobby passed on. Tokens and the secret are never
-// logged.
+// seats from the `options` the lobby passed on (the rollback match), or
+// `match_factory` makes any other HostedMatch (hosted_match.hpp). Exactly one
+// of the two is set. Tokens and the secret are never logged.
 
 #include <array>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
+#include "npk/gameserver/hosted_match.hpp"
 #include "npk/http/client.hpp"
 #include "npk/http/server.hpp"
 #include "npk/json/json.hpp"
@@ -43,12 +46,27 @@ namespace npk::gameserver {
 using SimulationFactory =
     std::function<std::unique_ptr<session::Simulation>(std::size_t players, const json::Value& options)>;
 
+inline constexpr std::size_t kMinSecret = 16;
+inline constexpr std::size_t kMaxSeats = 16;      // the default seats a room may have
+inline constexpr std::size_t kMaxSeatsLimit = 64;  // the most max_seats may be
+inline constexpr std::size_t kMaxMatches = 100000;
+// A registration lists the rooms the server holds only up to this many (the lobby's body limit);
+// above it, the lobby relies on the boot id alone.
+inline constexpr std::size_t kMaxListedRooms = 1000;
+
 struct GameServerConfig {
+  // Exactly one of the two is set: a rollback game (a Simulation), or any other
+  // kind of match (a HostedMatch). create() refuses otherwise.
   SimulationFactory factory;
+  MatchFactory match_factory;
   std::string control_secret;  // required, at least kMinSecret bytes
   transport::Address control_bind = transport::Address::any_v4(9000);
   std::size_t max_matches = 16;  // at most kMaxMatches
-  // transport.max_connections is raised, if needed, to max_matches * kMaxSeats + max_unjoined.
+  // Seats a room may have, at most kMaxSeatsLimit. A rollback game is further
+  // limited by session::msg::shape_supported (16 players); only hosted matches
+  // use the higher limit.
+  std::size_t max_seats = kMaxSeats;
+  // transport.max_connections is raised, if needed, to max_matches * max_seats + max_unjoined.
   transport::ServerConfig transport{};
   session::MatchConfig match{};
   http::ServerConfig control_http{};
@@ -68,13 +86,6 @@ struct GameServerConfig {
   std::function<void(std::string_view)> log;  // optional; never given a token or the secret
 };
 
-inline constexpr std::size_t kMinSecret = 16;
-inline constexpr std::size_t kMaxSeats = 16;
-inline constexpr std::size_t kMaxMatches = 100000;
-// A registration lists the rooms the server holds only up to this many (the lobby's body limit);
-// above it, the lobby relies on the boot id alone.
-inline constexpr std::size_t kMaxListedRooms = 1000;
-
 struct GameServerStats {
   std::uint64_t matches_started = 0;
   std::uint64_t matches_finished = 0;
@@ -91,12 +102,17 @@ struct GameServerStats {
 
 class GameServer final : private session::MatchIo {
  public:
-  // Null on failure (no factory, a short secret, the control port is taken), with the reason in *error.
+  // Null on failure (no factory or both factories, a short secret, the control port is taken),
+  // with the reason in *error.
   static std::unique_ptr<GameServer> create(transport::Link& link, GameServerConfig config,
                                             std::string* error = nullptr);
   ~GameServer() override;
 
   void update(transport::Micros now);
+  // When update() should next be called: the earliest of the matches' next_wake()
+  // and the server's own timers (unjoined deadlines, registration, result retries).
+  // Empty: no preference. The caller may always call sooner.
+  std::optional<transport::Micros> next_wake() const;
 
   transport::Address control_address() const { return control_->local_address(); }
   std::size_t match_count() const { return rooms_.size(); }
@@ -107,8 +123,7 @@ class GameServer final : private session::MatchIo {
   struct Room {
     std::string id;
     json::Value options;
-    std::unique_ptr<session::Simulation> sim;
-    std::unique_ptr<session::Match> match;
+    std::unique_ptr<HostedMatch> match;
     std::vector<std::array<std::uint8_t, session::msg::kTokenSize>> tokens;
   };
   struct Unjoined {

@@ -4,6 +4,7 @@
 //   NPK_HTTP_PORT           default 8080
 //   NPK_BIND                address to listen on, default 0.0.0.0
 //   NPK_MAX_ROOMS           default 256
+//   NPK_MAX_SEATS           seats a room may have, default 16, at most 64
 //   NPK_SITE_FILE           path of the home page's text (site.json: title, tagline, description, download, steps)
 //   NPK_SITE_DIR            directory of files that replace or add to the default home page
 
@@ -29,6 +30,7 @@ int main() {
   }
   const long port = env_int("NPK_HTTP_PORT", 8080, 1, 65535, &ok);
   cfg.max_rooms = static_cast<std::size_t>(env_int("NPK_MAX_ROOMS", 256, 1, 100000, &ok));
+  cfg.max_seats = static_cast<std::size_t>(env_int("NPK_MAX_SEATS", 16, 1, 64, &ok));
   if (!ok) return 2;
   if (const std::string file = env_string("NPK_SITE_FILE"); !file.empty()) {
     std::ifstream in(file, std::ios::binary);

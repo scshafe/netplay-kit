@@ -35,12 +35,12 @@ bool parse_token(std::string_view hex, std::array<std::uint8_t, session::msg::kT
   return true;
 }
 
-const char* outcome_name(session::Match::End e) {
+const char* outcome_name(HostedMatch::End e) {
   switch (e) {
-    case session::Match::End::Completed: return "completed";
-    case session::Match::End::Abandoned: return "abandoned";
-    case session::Match::End::NoShow: return "no_show";
-    case session::Match::End::TimedOut: return "timed_out";
+    case HostedMatch::End::Completed: return "completed";
+    case HostedMatch::End::Abandoned: return "abandoned";
+    case HostedMatch::End::NoShow: return "no_show";
+    case HostedMatch::End::TimedOut: return "timed_out";
     default: return "unknown";
   }
 }
@@ -48,6 +48,38 @@ const char* outcome_name(session::Match::End e) {
 std::string_view as_view(const std::array<std::uint8_t, session::msg::kTokenSize>& t) {
   return {reinterpret_cast<const char*>(t.data()), t.size()};
 }
+
+// The rollback match as a HostedMatch: the Simulation and the session::Match
+// around it, exactly as the server hosted them before the interface existed.
+// Nothing changes for a rollback game: it still refuses a join after the start
+// (until decision 0006's mechanism lands) and asks for no wake of its own.
+class RollbackMatch final : public HostedMatch {
+ public:
+  RollbackMatch(session::MatchIo& io, std::unique_ptr<session::Simulation> sim, const session::MatchConfig& cfg)
+      : sim_(std::move(sim)), match_(io, *sim_, cfg) {}
+
+  bool add_player(transport::ConnectionId id, std::size_t seat) override { return match_.add_player(id, seat); }
+  bool seat_connected(std::size_t seat) const override { return match_.seat_connected(seat); }
+  void remove_player(transport::ConnectionId id) override { match_.remove_player(id); }
+  void on_message(transport::ConnectionId id, const transport::Message& m) override { match_.on_message(id, m); }
+  void update(transport::Micros now) override { match_.update(now); }
+  bool done() const override { return match_.done(); }
+  End end() const override { return static_cast<End>(match_.end()); }
+  std::uint64_t frames() const override { return match_.next_frame(); }
+  bool seat_joined(std::size_t seat) const override { return match_.seat_bound(seat); }
+  std::string result_json() const override { return sim_->result_json(); }
+
+ private:
+  std::unique_ptr<session::Simulation> sim_;
+  session::Match match_;
+};
+
+// The adapter casts between the two End enums; they must say the same thing.
+static_assert(static_cast<int>(HostedMatch::End::None) == static_cast<int>(session::Match::End::None));
+static_assert(static_cast<int>(HostedMatch::End::Completed) == static_cast<int>(session::Match::End::Completed));
+static_assert(static_cast<int>(HostedMatch::End::Abandoned) == static_cast<int>(session::Match::End::Abandoned));
+static_assert(static_cast<int>(HostedMatch::End::NoShow) == static_cast<int>(session::Match::End::NoShow));
+static_assert(static_cast<int>(HostedMatch::End::TimedOut) == static_cast<int>(session::Match::End::TimedOut));
 
 }  // namespace
 
@@ -61,14 +93,17 @@ std::unique_ptr<GameServer> GameServer::create(transport::Link& link, GameServer
     if (error) *error = why;
     return nullptr;
   };
-  if (!config.factory) return fail("no simulation factory");
+  if (config.factory && config.match_factory) return fail("set exactly one of factory and match_factory");
+  if (!config.factory && !config.match_factory) return fail("no simulation or match factory");
   if (config.control_secret.size() < kMinSecret) return fail("the control secret is missing or too short");
   if (config.max_matches == 0) return fail("max_matches must be at least 1");
   if (config.max_matches > kMaxMatches) return fail("max_matches is too large");
+  if (config.max_seats == 0) return fail("max_seats must be at least 1");
+  if (config.max_seats > kMaxSeatsLimit) return fail("max_seats is too large");
   // Every seat of every match, and every connection still to join, must fit under the transport's cap, or a
   // player of a match the server accepted is refused with no reply (review defect D4). A larger cap is kept.
   config.transport.max_connections =
-      std::max(config.transport.max_connections, config.max_matches * kMaxSeats + config.max_unjoined);
+      std::max(config.transport.max_connections, config.max_matches * config.max_seats + config.max_unjoined);
   config.match.max_message_size = config.transport.connection.max_message_size;
   std::unique_ptr<GameServer> gs(new GameServer(link, std::move(config)));
   GameServer* self = gs.get();
@@ -136,7 +171,7 @@ Response GameServer::create_room(const http::Request& r) {
   const json::Value* id = doc->find("room_id");
   const json::Value* seats = doc->find("seats");
   if (!id || !id->as_string() || !session::msg::valid_room_id(*id->as_string())) return refuse(400, "bad room_id");
-  if (!seats || !seats->as_array() || seats->as_array()->empty() || seats->as_array()->size() > kMaxSeats)
+  if (!seats || !seats->as_array() || seats->as_array()->empty() || seats->as_array()->size() > cfg_.max_seats)
     return refuse(400, "bad seats");
   Room room;
   room.id = *id->as_string();
@@ -157,11 +192,17 @@ Response GameServer::create_room(const http::Request& r) {
     options = *o;
   }
   room.options = options;
-  room.sim = cfg_.factory(room.tokens.size(), options);
-  if (!room.sim || room.sim->player_count() != room.tokens.size() ||
-      !session::msg::shape_supported(room.sim->player_count(), room.sim->input_size()))
-    return refuse(400, "unsupported game or options");
-  room.match = std::make_unique<session::Match>(static_cast<session::MatchIo&>(*this), *room.sim, cfg_.match);
+  if (cfg_.factory) {
+    auto sim = cfg_.factory(room.tokens.size(), options);
+    if (!sim || sim->player_count() != room.tokens.size() ||
+        !session::msg::shape_supported(sim->player_count(), sim->input_size()))
+      return refuse(400, "unsupported game or options");
+    room.match = std::make_unique<RollbackMatch>(static_cast<session::MatchIo&>(*this), std::move(sim), cfg_.match);
+  } else {
+    // The match itself decides whether it can run these seats and options.
+    room.match = cfg_.match_factory(static_cast<session::MatchIo&>(*this), room.tokens.size(), options);
+    if (!room.match) return refuse(400, "unsupported game or options");
+  }
   const std::string rid = room.id;
   rooms_.emplace(rid, std::move(room));
   ++stats_.matches_started;
@@ -211,14 +252,14 @@ void GameServer::queue_result(Room& room) {
   json::Value v;
   v.set("room_id", room.id);
   v.set("outcome", outcome_name(room.match->end()));
-  v.set("frames", static_cast<std::int64_t>(room.match->next_frame()));
+  v.set("frames", static_cast<std::int64_t>(room.match->frames()));
   json::Value joined = json::Value(json::Value::Array{});
-  for (std::size_t i = 0; i < room.match->players(); ++i) joined.push_back(room.match->seat_bound(i));
+  for (std::size_t i = 0; i < room.tokens.size(); ++i) joined.push_back(room.match->seat_joined(i));
   v.set("joined", joined);
   // The game's own account, if it is well-formed JSON and small.
   json::Limits small;
   small.max_bytes = 16 * 1024;
-  auto game = json::parse(room.sim->result_json(), small);
+  auto game = json::parse(room.match->result_json(), small);
   v.set("result", game ? std::move(*game) : json::Value());
   PendingResult p;
   p.room = room.id;
@@ -306,6 +347,25 @@ void GameServer::update(Micros now) {
   control_->update(now);
   client_.update(now);
   pump_lobby(now);
+}
+
+std::optional<Micros> GameServer::next_wake() const {
+  std::optional<Micros> soonest;
+  auto consider = [&](Micros t) {
+    if (!soonest || t < *soonest) soonest = t;
+  };
+  for (const auto& kv : rooms_) {
+    if (const auto w = kv.second.match->next_wake()) consider(*w);
+  }
+  for (const auto& kv : unjoined_) consider(kv.second.since + cfg_.unjoined_timeout);
+  if (!cfg_.lobby.empty()) {
+    if (!lobby_addr_) consider(next_resolve_);
+    consider(next_register_);
+    for (const PendingResult& p : results_) {
+      if (!p.in_flight) consider(p.next_try);
+    }
+  }
+  return soonest;
 }
 
 void GameServer::pump_lobby(Micros now) {
