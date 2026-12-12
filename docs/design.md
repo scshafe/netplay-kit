@@ -10,7 +10,7 @@ record in `docs/decisions/`.
 | --- | --- | --- |
 | `npk::transport` | client and server | UDP sockets, connection handshake, sequence numbers and acks, an unreliable channel (inputs, state) and a reliable ordered channel (control), MTU-safe packets, round-trip and clock-offset estimation |
 | `npk::session` | client and server | The netcode, generic over a game's `Simulation` interface (`step(frame, inputs)`, `snapshot`, `restore`, `hash`, input encode and decode): input exchange, prediction, rollback and re-simulation, input delay, desync detection by hash |
-| `npk-gameserver` | container | Hosts matches. It is authoritative: it orders and timestamps inputs, relays them, checks hashes and decides the result. It embeds a game's simulation through the same interface |
+| `npk-gameserver` | container | Hosts matches. For a rollback game it is authoritative: it orders and timestamps inputs, relays them, checks hashes and decides the result, embedding the game's simulation through the same interface. It can also host a game's own kind of match behind `HostedMatch` (decision 0008) |
 | `npk-lobby` | container | HTTP + JSON (and a push channel, such as WebSocket or long-poll): rooms, seats, ready and start, and handing a room to a game server |
 | Home page | served by the lobby | A small static site: the game, a download link for the macOS app, how to join, and the rooms right now |
 
@@ -186,25 +186,40 @@ Decided in `docs/decisions/0003-room-handoff.md` and `0004-http-and-json.md`.
   constant time, from a variable named in the environment. Plain HTTP: before public
   hosting, a reverse proxy adds TLS.
 - **The game never appears here.** The game server is a library plus a `main`
-  helper that a game links with its `Simulation`; netplay-kit ships a toy-game
-  server as the example and for the compose file. `Simulation` gains an optional
-  `finished()` and `result_json()`.
+  helper that a game links with its `Simulation` (a rollback match) or its
+  `HostedMatch` factory (any other kind of match, decision 0008); netplay-kit
+  ships a toy-game server as the example and for the compose file. `Simulation`
+  gains an optional `finished()` and `result_json()`.
 
-**As built** (`npk/session/match.hpp`, `npk/gameserver/game_server.hpp`). `Match`
-is the server side of one match with no network of its own (it sends through a
-`MatchIo`); `ServerSession` hosts one match with seats by arrival, `GameServer`
-hosts many. The control API: `POST /rooms` (`room_id`, `seats` with 32-hex
+**As built** (`npk/session/match.hpp`, `npk/gameserver/game_server.hpp`,
+`npk/gameserver/hosted_match.hpp`). `Match` is the server side of one rollback
+match with no network of its own (it sends through a `MatchIo`);
+`ServerSession` hosts one match with seats by arrival, `GameServer` hosts many.
+`GameServer` hosts every match behind `HostedMatch` (decision 0008): seating,
+messages, the loop and the result. A `SimulationFactory` is wrapped in a
+`RollbackMatch` adapter (the `Simulation` and `Match` pair, unchanged); a
+`MatchFactory` makes any other kind of match, and exactly one of the two
+factories is set. The control API: `POST /rooms` (`room_id`, `seats` with 32-hex
 `token`s, `options` passed to the game's factory), `GET /rooms/<id>` (id, seat
 count and options, never tokens), `DELETE /rooms/<id>`, `GET
 /status`; 401 without the secret, 400 for anything malformed, 409 `full` or
-`exists`. A client's first reliable message is `Join` (room id, token); the token
-is compared against every seat of the room in constant time, a seat is taken once
-at a time, and three failures or five seconds of silence close the connection.
-A match ends when the game says it is `finished()` (it keeps sending until the
-clients have the last frames), when everyone has left, when not everyone joined
-in `join_timeout`, or after `max_duration`; the result (`outcome`, `frames`,
-`joined`, and the game's `result_json()`) is posted to the lobby and retried for a
-minute. Joining a match that has started is not supported yet.
+`exists`. A room has at most `max_seats` seats (default 16, at most 64,
+`NPK_MAX_SEATS` in both executables); a rollback game is still limited to 16
+players by `session::msg::shape_supported`. A client's first reliable message is
+`Join` (room id, token); the token is compared against every seat of the room in
+constant time, a seat is taken once at a time, and three failures or five seconds
+of silence close the connection. A match ends when the game says it is over (a
+rollback match keeps sending until the clients have the last frames), when
+everyone has left, when not everyone joined in time, or after its time limit;
+the result (`outcome`, `frames`, `joined`, and the match's `result_json()`) is
+posted to the lobby and retried for a minute. Whether a late or returning player
+is let in is the match's answer: the server does not refuse joins after the
+start, the rollback adapter still does (until decision 0006's mechanism lands),
+and a hosted match may let a dropped player return to its seat. The loop calls
+`update()` when a datagram arrives or when `GameServer::next_wake()` says so
+(the earliest of the matches' `next_wake()` and the server's own timers), never
+sleeping past 2 ms; a rollback match asks for no wake and its timing is
+unchanged.
 
 **The lobby as built** (`npk/lobby/lobby.hpp` lists the whole API). A room is
 open -> starting -> playing -> finished. There are no accounts: joining a room

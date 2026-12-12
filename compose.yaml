@@ -8,6 +8,7 @@ services:
     build: { context: ., dockerfile: docker/Dockerfile, target: lobby }
     environment:
       - NPK_CONTROL_SECRET
+      - NPK_MAX_SEATS=${NPK_MAX_SEATS:-16}
       - NPK_SITE_FILE=/site.json
     volumes:
       # What the home page says (title, download link, steps): a game's own file goes here.
@@ -27,6 +28,7 @@ services:
       # What players put in their client: the address of this machine as they reach it.
       - NPK_ADVERTISE_UDP=${NPK_PUBLIC_UDP:-localhost:7777}
       - NPK_MAX_MATCHES=${NPK_MAX_MATCHES:-16}
+      - NPK_MAX_SEATS=${NPK_MAX_SEATS:-16}
     ports:
       - "${NPK_UDP_PORT:-7777}:7777/udp"
     depends_on: [lobby]

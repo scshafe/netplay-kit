@@ -21,9 +21,12 @@ export NPK_CONTROL_SECRET_VAR=E2E_SECRET
 # No secret, no start.
 if env -u E2E_SECRET "$bin/npk_lobby" 2>/dev/null; then echo "lobby started without a secret"; exit 1; fi
 if E2E_SECRET=short "$bin/toy_gameserver" 2>/dev/null; then echo "game server started with a short secret"; exit 1; fi
+# NPK_MAX_SEATS is read by both executables, and bounded (1..64).
+if NPK_MAX_SEATS=65 "$bin/npk_lobby" 2>/dev/null; then echo "lobby accepted NPK_MAX_SEATS=65"; exit 1; fi
+if NPK_MAX_SEATS=0 "$bin/toy_gameserver" 2>/dev/null; then echo "game server accepted NPK_MAX_SEATS=0"; exit 1; fi
 
-NPK_BIND=127.0.0.1 NPK_HTTP_PORT=$lobby_port "$bin/npk_lobby" 2>"$work/lobby.log" & lobby=$!; pids+=("$lobby")
-NPK_UDP_PORT=$udp_port NPK_CONTROL_PORT=$control_port NPK_CONTROL_BIND=127.0.0.1 NPK_MAX_MATCHES=2 \
+NPK_BIND=127.0.0.1 NPK_HTTP_PORT=$lobby_port NPK_MAX_SEATS=64 "$bin/npk_lobby" 2>"$work/lobby.log" & lobby=$!; pids+=("$lobby")
+NPK_UDP_PORT=$udp_port NPK_CONTROL_PORT=$control_port NPK_CONTROL_BIND=127.0.0.1 NPK_MAX_MATCHES=2 NPK_MAX_SEATS=64 \
   NPK_LOBBY=127.0.0.1:$lobby_port NPK_ADVERTISE_CONTROL=127.0.0.1:$control_port NPK_ADVERTISE_UDP=127.0.0.1:$udp_port \
   "$bin/toy_gameserver" 2>"$work/gameserver.log" & gs=$!; pids+=("$gs")
 sleep 0.5
@@ -34,6 +37,10 @@ curl -sf "http://127.0.0.1:$lobby_port/style.css" >/dev/null || { echo "no style
 curl -sf "http://127.0.0.1:$lobby_port/app.js" >"$work/app.js" || { echo "no script"; exit 1; }
 if command -v node >/dev/null 2>&1; then node --check "$work/app.js" || { echo "app.js does not parse"; exit 1; }; fi
 curl -sf "http://127.0.0.1:$lobby_port/api/site" | grep -q '"steps"' || { echo "no site text"; exit 1; }
+
+# With NPK_MAX_SEATS=64 a room past the old 16-seat limit is accepted (it stays open; no bots take it).
+curl -sf -X POST "http://127.0.0.1:$lobby_port/api/rooms" -d '{"name":"bigroom","game":"toy","seats":20}' \
+  | grep -Eq '"seat_count":[[:space:]]*20' || { echo "no 20-seat room"; exit 1; }
 
 room="e2e-$RANDOM"
 "$bin/toy_bot" --lobby 127.0.0.1:$lobby_port --room "$room" --create 2 --frames 240 --name alice --timeout 60 >"$work/alice.out" 2>&1 & a=$!

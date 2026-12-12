@@ -29,7 +29,10 @@ build/toy_bot --lobby localhost:8080 --room demo
 
 A game plugs in by implementing `npk::session::Simulation` and calling
 `npk::gameserver::run(factory)` in its server's `main`; see `examples/toy` and
-[docs/design.md](docs/design.md).
+[docs/design.md](docs/design.md). A game with its own netcode (a
+server-authoritative match, say) implements `npk::gameserver::HostedMatch`
+instead and passes a `MatchFactory` to the same `run`
+([docs/decisions/0008-hosted-matches.md](docs/decisions/0008-hosted-matches.md)).
 
 ## Build and test
 
