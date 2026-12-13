@@ -38,3 +38,21 @@ jobs:
       - name: Verify (dev.toml [verify] command)
         run: |
           ./scripts/verify
+
+  # The library must also build for apps with an older macOS deployment target:
+  # floating std::from_chars is unavailable below macOS 26 (request 0002, #32).
+  # The same [verify] command; MACOSX_DEPLOYMENT_TARGET is what CMake reads to set
+  # the deployment target, so this builds and tests everything at macOS 14.
+  macos-low-target:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Verify at the macOS 14 deployment target (dev.toml [verify] command)
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "14.0"
+        run: |
+          ./scripts/verify

@@ -1,11 +1,27 @@
 // The JSON parser and writer: what it accepts, what it must refuse, its limits,
 // and that no input (random, or a valid document changed anywhere) breaks it.
 
+#include <charconv>
+#include <cmath>
 #include <cstdio>
 #include <random>
+#include <string>
 
 #include "check.hpp"
 #include "npk/json/json.hpp"
+
+#if defined(__APPLE__)
+#include <AvailabilityMacros.h>
+#endif
+
+// Floating std::from_chars is the reference the double branch replaced (it is
+// unavailable below macOS 26). Where it is available, number_equivalence also
+// compares against it live; the fixed corpus below runs on every platform.
+#if !defined(__APPLE__) || (defined(__MAC_OS_X_VERSION_MIN_REQUIRED) && __MAC_OS_X_VERSION_MIN_REQUIRED >= 260000)
+#define NPK_FLOAT_FROM_CHARS 1
+#else
+#define NPK_FLOAT_FROM_CHARS 0
+#endif
 
 using namespace npk::json;
 
@@ -117,6 +133,89 @@ void garbage() {
   }
 }
 
+// The double branch of the number parser uses a C-locale strtod (floating
+// std::from_chars is unavailable below macOS 26). It must read every number to
+// the same double from_chars does, and refuse exactly what from_chars refuses.
+void number_equivalence() {
+  // Accepted, with the exact value from_chars gives. Overflow-adjacent,
+  // subnormal, rounding and past-int64 cases are the ones a fallback can get wrong.
+  struct Case { const char* text; double want; };
+  const Case accept[] = {
+      {"1.5", 1.5}, {"-2e3", -2e3}, {"0.1", 0.1}, {"1e2", 1e2}, {"1.5e-3", 1.5e-3},
+      {"1e308", 1e308}, {"1.7976931348623157e308", 1.7976931348623157e308},  // DBL_MAX
+      {"2.2250738585072014e-308", 2.2250738585072014e-308},                  // DBL_MIN
+      {"2.2250738585072011e-308", 2.2250738585072011e-308},                  // largest subnormal
+      {"5e-324", 5e-324}, {"4.9e-324", 4.9e-324}, {"2e-323", 2e-323}, {"1e-323", 1e-323},
+      {"2.4703282292062328e-324", 2.4703282292062328e-324},                  // rounds up to the smallest subnormal
+      {"9223372036854775808", 9223372036854775808.0},                        // past int64: a double
+      {"18446744073709551615", 18446744073709551615.0},
+      {"12345678901234567890", 12345678901234567890.0},
+      {"9007199254740993", 9007199254740993.0},                              // 2^53+1 rounds to 2^53
+      {"0.1000000000000000055511151231257827", 0.1000000000000000055511151231257827},
+      {"1.0000000000000002", 1.0000000000000002},
+      {"3.14159265358979323846264338327950288", 3.14159265358979323846264338327950288},
+      {"1e-300", 1e-300}, {"1e300", 1e300},
+  };
+  for (const Case& c : accept) {
+    auto v = parse(c.text);
+    CHECK(v && v->as_double() && *v->as_double() == c.want);
+  }
+  // Refused: overflow to infinity, and underflow to zero. (Subnormals above are kept.)
+  for (const char* t : {"1e309", "-1e309", "1.7976931348623159e308", "1e999",
+                        "1e-400", "-1e-400", "1e-324", "2.4703282292062327e-324",
+                        "1e2147483647", "1e-2147483648"}) {
+    CHECK(!parse(t));
+  }
+  // An exact zero with an extreme exponent is still zero (no ERANGE): accepted.
+  for (const char* t : {"0e-400", "0e999", "-0e999", "0.0e-999"}) {
+    auto v = parse(t);
+    CHECK(v && v->as_double() && *v->as_double() == 0.0);
+  }
+
+#if NPK_FLOAT_FROM_CHARS
+  // Live differential against floating std::from_chars: the corpus above and a
+  // generated set of valid JSON numbers must give the same value, or both refuse.
+  auto differs = [](std::string_view s) {
+    double ref = 0;
+    const auto r = std::from_chars(s.data(), s.data() + s.size(), ref);
+    const bool fc_ok = r.ec == std::errc() && r.ptr == s.data() + s.size() && std::isfinite(ref);
+    const auto v = parse(s);
+    if (fc_ok) return !(v && v->as_double() && *v->as_double() == ref);
+    return v.has_value();
+  };
+  for (const Case& c : accept) CHECK(!differs(c.text));
+  for (const char* t : {"1e309", "-1e309", "1.7976931348623159e308", "1e999", "1e-400", "-1e-400",
+                        "1e-324", "2.4703282292062327e-324", "1e2147483647", "1e-2147483648",
+                        "0e-400", "0e999", "-0e999", "0.0e-999", "-0", "0"}) {
+    CHECK(!differs(t));
+  }
+  std::mt19937_64 rng(20261212);
+  for (int i = 0; i < 100000; ++i) {
+    std::string s;
+    if (rng() % 2) s += '-';
+    if (rng() % 4 == 0) {
+      s += '0';
+    } else {
+      s += static_cast<char>('1' + rng() % 9);
+      for (int k = 0, n = static_cast<int>(rng() % 16); k < n; ++k) s += static_cast<char>('0' + rng() % 10);
+    }
+    if (rng() % 2) {
+      s += '.';
+      for (int k = 0, n = 1 + static_cast<int>(rng() % 16); k < n; ++k) s += static_cast<char>('0' + rng() % 10);
+    }
+    if (rng() % 2) {
+      s += (rng() % 2) ? 'e' : 'E';
+      int e = static_cast<int>(rng() % 801) - 400;  // -400..400: spans overflow and underflow
+      if (e < 0) { s += '-'; e = -e; }
+      else if (rng() % 2) s += '+';
+      s += std::to_string(e);
+    }
+    if (s.size() > 40) continue;  // the parser's own length limit
+    CHECK(!differs(s));
+  }
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -125,6 +224,7 @@ int main() {
   limits();
   writes();
   garbage();
+  number_equivalence();
   std::puts("json_test: ok");
   return 0;
 }

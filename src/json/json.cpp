@@ -1,9 +1,16 @@
 #include "npk/json/json.hpp"
 
+#include <cerrno>
 #include <charconv>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
+
+#if defined(__unix__) || defined(__APPLE__)
+#include <locale.h>
+#endif
 
 namespace npk::json {
 
@@ -57,6 +64,15 @@ Value& Value::set(std::string key, Value v) {
 }
 
 namespace {
+
+#if defined(__unix__) || defined(__APPLE__)
+// The C locale for number parsing, made once. Parsing must not depend on a
+// locale the host process may have set; the kit itself never calls setlocale.
+locale_t c_locale() {
+  static const locale_t loc = newlocale(LC_NUMERIC_MASK, "C", nullptr);
+  return loc;
+}
+#endif
 
 class Parser {
  public:
@@ -311,9 +327,25 @@ class Parser {
         return true;
       }
     }
-    double d;
-    auto r = std::from_chars(b, e, d);
-    if (r.ec != std::errc() || r.ptr != e || !std::isfinite(d)) return bad("number out of range");
+    // Floating-point std::from_chars is unavailable below macOS 26 (Apple's
+    // libc++ ships it in the dylib only from 26), so the double branch reads a
+    // C-locale strtod on a terminated copy. The grammar is already validated and
+    // the text is at most 40 bytes. This matches from_chars: overflow gives ±inf
+    // and underflow to zero gives ±0 with ERANGE (both refused), subnormals are
+    // kept even though they set ERANGE, and an exact zero ("0e999") sets no
+    // errno. json_test's number_equivalence proves it against from_chars.
+    char buf[41];
+    const std::size_t n = static_cast<std::size_t>(e - b);
+    std::memcpy(buf, b, n);
+    buf[n] = '\0';
+    char* end = nullptr;
+    errno = 0;
+#if defined(__unix__) || defined(__APPLE__)
+    const double d = strtod_l(buf, &end, c_locale());
+#else
+    const double d = std::strtod(buf, &end);  // the kit never calls setlocale; the default locale is "C"
+#endif
+    if (end != buf + n || !std::isfinite(d) || (d == 0 && errno == ERANGE)) return bad("number out of range");
     out = Value(d);
     return true;
   }
